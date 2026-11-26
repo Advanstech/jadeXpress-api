@@ -16,6 +16,19 @@ export const TenderBreakdownSchema = z.object({
   reference: z.string().optional(),
 });
 
+/**
+ * Physical card terminal used outside the POS app. No API exists for these
+ * devices — the cashier records the slip details so the money can be
+ * reconciled against the terminal's end-of-day settlement report.
+ */
+export const TerminalSlipSchema = z.object({
+  reference: z.string().min(1).max(100),
+  terminalId: z.string().max(50).optional(),
+  last4: z.string().max(4).optional(),
+  approvalCode: z.string().max(30).optional(),
+  slipUrl: z.string().url().max(500).optional(),
+});
+
 export const CreateSaleSchema = z.object({
   // Client-generated UUID — idempotency for offline sync
   clientId: z.string().uuid(),
@@ -31,6 +44,10 @@ export const CreateSaleSchema = z.object({
   loyaltyPointsRedeemed: z.number().int().min(0).default(0),
   momoReference: z.string().optional(),
   cardReference: z.string().optional(),
+  // Gateway-verified collection (payment_intent must be `captured`)
+  paymentIntentId: z.string().uuid().optional(),
+  // Money captured on a physical terminal — self-attested, recorded as such
+  terminal: TerminalSlipSchema.optional(),
   createdOffline: z.boolean().default(false),
   notes: z.string().optional(),
 });

@@ -1,22 +1,53 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, Req } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
+import { z } from 'zod';
 import { Public } from '../../common/decorators/public.decorator';
+import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { InitializePaystackDto } from './dto/initialize-paystack.dto';
-import { RequestMomoDto } from './dto/request-momo.dto';
-import { InitializeStanbicDto } from './dto/initialize-stanbic.dto';
 import { InitializeNgeniusDto, InitializeNgeniusSchema } from './dto/initialize-ngenius.dto';
 import { PaymentsService } from './payments.service';
 import { NgeniusService } from './ngenius.service';
+import { PaymentIntentsService } from './payment-intents.service';
 
+const CreateIntentSchema = z.object({
+  channel: z.enum(['card', 'momo']),
+  amountPesewas: z.number().int().positive(),
+  customerId: z.string().uuid().optional(),
+  // Collected for the receipt/audit trail; the hosted page asks again for push
+  phone: z.string().min(9).max(15).optional(),
+  network: z.enum(['MTN', 'Telecel', 'AT']).optional(),
+  email: z.string().email().optional(),
+  label: z.string().max(120).optional(),
+});
+
+type CreateIntentDto = z.infer<typeof CreateIntentSchema>;
+
+@ApiTags('payments')
+@ApiBearerAuth()
 @Controller('payments')
 export class PaymentsController {
   constructor(
     private readonly paymentsService: PaymentsService,
     private readonly ngeniusService: NgeniusService,
+    private readonly intents: PaymentIntentsService,
     private readonly config: ConfigService,
   ) {}
 
+  // ── Paystack (legacy storefront card rail) ────────────────────────────────
   @Public()
   @Post('paystack/initialize')
   async initializePaystack(@Body() dto: InitializePaystackDto) {
@@ -30,49 +61,100 @@ export class PaymentsController {
   }
 
   @Public()
-  @Post('momo/request')
-  async requestMomo(@Body() dto: RequestMomoDto) {
-    return this.paymentsService.requestMomo(dto);
-  }
-
-  @Public()
   @Get('paystack/key')
   getPaystackPublicKey() {
     return { publicKey: this.config.get('payments.paystackPublicKey') };
   }
 
-  // ── Stanbic Bank Ghana / Advansis Gateway Endpoints ──────────────────────
-  @Public()
-  @Post('stanbic/initialize')
-  async initializeStanbic(@Body() dto: InitializeStanbicDto) {
-    return this.paymentsService.initializeStanbic(dto);
-  }
-
-  @Public()
-  @Get('stanbic/status/:reference')
-  async getStanbicStatus(@Param('reference') reference: string) {
-    return this.paymentsService.verifyStanbic(reference);
-  }
-
-  @Public()
-  @Post('stanbic/webhook')
-  async handleStanbicWebhook(
-    @Req() req: any,
-    @Body() payload: any,
-    @Headers('x-stanbic-signature') signature?: string,
+  // ── Payment intents — POS checkout (staff-authenticated) ──────────────────
+  /**
+   * Start a collection. Returns the hosted-page link plus how the payer must
+   * be prompted (`delivery`): with the current Stanbic outlet that is always
+   * `redirect` — the wallet/card choice and the PIN prompt happen on the
+   * bank's page. The POS renders a QR + "send link" while it polls.
+   */
+  @Post('intents')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Create a payment intent (POS MoMo/card collection)' })
+  async createIntent(
+    @Body(new ZodValidationPipe(CreateIntentSchema)) dto: CreateIntentDto,
+    @CurrentUser() user: JwtPayload,
   ) {
-    // Cryptographically verify signature if present
-    const rawBody = JSON.stringify(payload);
-    if (signature) {
-      const isValid = this.paymentsService.verifyWebhookSignature(rawBody, signature);
-      if (!isValid) {
-        return { status: 'rejected', message: 'Invalid cryptographic signature' };
-      }
-    }
-    return { status: 'received', reference: payload?.reference };
+    const intent = await this.intents.create({
+      channel: dto.channel,
+      amountPesewas: dto.amountPesewas,
+      storeId: user.storeId,
+      cashierId: user.sub,
+      customerId: dto.customerId,
+      payerPhone: dto.phone,
+      payerNetwork: dto.network,
+      email: dto.email,
+      description: dto.label,
+      merchantOrderReference: dto.label,
+      customer: { email: dto.email, phone: dto.phone },
+    });
+
+    return this.present(intent);
   }
 
-  // ── N-Genius (Network International) Hosted Payment Page ─────────────────
+  /**
+   * What the collection outlet can actually take right now. Populated from the
+   * last order-create response — the gateway's `paymentMethods` block is the
+   * only authoritative answer to "is mobile money live?" (the paypage can only
+   * display methods the bank configured for this outlet).
+   */
+  @Get('gateway/capabilities')
+  @ApiOperation({ summary: 'Payment methods the outlet is provisioned for' })
+  async gatewayCapabilities(@Query('probe') probe?: string) {
+    // `?probe=true` asks the bank directly (GHS 1.00 order, read methods, then
+    // cancel it) instead of relying on the last payment that happened.
+    const caps =
+      probe === 'true'
+        ? await this.ngeniusService.probeCapabilities()
+        : this.ngeniusService.capabilities();
+    const outlet = this.config.get<string>('payments.ngenius.outletReference');
+    const families = caps?.methods ?? null;
+    const walletMethods = families
+      ? Object.entries(families)
+          .filter(([family]) => family !== 'card')
+          .flatMap(([, list]) => list)
+      : [];
+    return {
+      gateway: this.ngeniusService.name,
+      outlet,
+      supportsPush: this.ngeniusService.supportsPush('momo'),
+      methods: families,
+      mobileMoneyAvailable: walletMethods.length > 0,
+      observedAt: caps?.observedAt ?? null,
+      note: families
+        ? null
+        : 'No order has been created since the API started — create one to observe the outlet configuration.',
+    };
+  }
+
+  /** Poll target for the POS "awaiting customer approval" modal. */
+  @Get('intents/:id')
+  @ApiOperation({ summary: 'Payment intent status (re-verifies with the gateway)' })
+  async getIntent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('refresh') refresh?: string,
+  ) {
+    const intent =
+      refresh === 'false'
+        ? await this.intents.getById(id, user.storeId)
+        : await this.intents.sync(id, user.storeId);
+    return this.present(intent);
+  }
+
+  @Post('intents/:id/cancel')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Abandon a payment intent (cashier switched tender)' })
+  async cancelIntent(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
+    return this.present(await this.intents.cancel(id, user.storeId));
+  }
+
+  // ── N-Genius (Network International) ─────────────────────────────────────
   @Public()
   @Post('ngenius/initialize')
   async initializeNgenius(
@@ -87,9 +169,56 @@ export class PaymentsController {
     return this.ngeniusService.getOrderStatus(order);
   }
 
+  /**
+   * Gateway callback. The body is never trusted — the referenced intent is
+   * re-verified through the reporting API, which is also what marks a
+   * storefront order paid if the customer closed the tab.
+   */
   @Public()
   @Post('ngenius/webhook')
-  async ngeniusWebhook(@Body() payload: any) {
-    return this.ngeniusService.handleWebhook(payload);
+  @HttpCode(HttpStatus.OK)
+  async ngeniusWebhook(
+    @Req() req: any,
+    @Body() payload: any,
+    @Headers('x-ngenius-signature') signature?: string,
+  ) {
+    const secret = this.config.get<string>('payments.ngenius.webhookSecret');
+    if (secret) {
+      // rawBody is enabled in main.ts — required for an exact HMAC match.
+      const rawBody = req?.rawBody ?? JSON.stringify(payload);
+      if (!this.paymentsService.verifyHmacSignature(rawBody, signature, secret)) {
+        return { status: 'rejected', message: 'Invalid signature' };
+      }
+    }
+
+    const reference = this.ngeniusService.extractWebhookReference(payload);
+    if (!reference) return { status: 'ignored', message: 'No order reference' };
+
+    const intent = await this.intents.findByGatewayRef(reference);
+    if (!intent) return { status: 'ignored', message: 'Unknown order reference' };
+
+    const synced = await this.intents.sync(intent.id);
+    return { status: 'received', intentStatus: synced.status };
+  }
+
+  private present(intent: Awaited<ReturnType<PaymentIntentsService['create']>>) {
+    return {
+      id: intent.id,
+      reference: intent.reference,
+      status: intent.status,
+      channel: intent.channel,
+      delivery: intent.delivery,
+      amountPesewas: intent.amountPesewas,
+      currencyCode: intent.currencyCode,
+      paymentUrl: intent.paymentUrl,
+      // Needed for support/reconciliation against the bank's reporting portal.
+      gatewayOrderRef: intent.gatewayOrderRef,
+      payerPhone: intent.payerPhone,
+      payerNetwork: intent.payerNetwork,
+      gatewayState: intent.gatewayState,
+      failureReason: intent.failureReason,
+      expiresAt: intent.expiresAt,
+      capturedAt: intent.capturedAt,
+    };
   }
 }

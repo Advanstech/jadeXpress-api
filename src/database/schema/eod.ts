@@ -52,6 +52,13 @@ export const eodRecords = pgTable(
       .default([]),
     momoConfirmed: integer('momo_confirmed').notNull().default(0),
 
+    // Card terminal settlement (populated at closeEod). Card takings happen on
+    // a physical bank terminal outside this app, so the card total is
+    // self-attested. Null = never reconciled, which is different from "zero".
+    terminalConfirmed: integer('terminal_confirmed'),
+    terminalVariance: integer('terminal_variance'),
+    terminalReportRef: varchar('terminal_report_ref', { length: 100 }),
+
     // Variances
     cashVariance: integer('cash_variance').notNull().default(0),
     momoVariance: integer('momo_variance').notNull().default(0),

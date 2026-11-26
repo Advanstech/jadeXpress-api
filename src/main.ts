@@ -26,6 +26,9 @@ async function bootstrap() {
         // Stay just above typical LB idle timeout (60s) to avoid premature resets
         keepAliveTimeout: 61_000,
       }),
+      // Gateway webhooks are HMAC-signed over the exact request bytes — keep
+      // the raw body so signature verification is not defeated by re-encoding.
+      { rawBody: true },
     );
 
     const config = app.get(ConfigService);
@@ -81,7 +84,13 @@ async function bootstrap() {
         }
         // Payments are public (storefront checkout) but hitting upstream
         // providers costs money and spams customer phones — keep it tight.
-        if (req.url?.startsWith(`/${apiPrefix}/payments/`)) return 30;
+        // Intent polling is the exception: several tills behind one NAT IP
+        // poll every few seconds while a customer approves on their phone.
+        if (req.url?.startsWith(`/${apiPrefix}/payments/`)) {
+          if (req.method === 'GET' && req.url.includes('/intents')) return 600;
+          if (req.url.includes('/webhook')) return 120;
+          return 30;
+        }
         return 300;
       },
       timeWindow: '1 minute',

@@ -12,6 +12,7 @@ import {
   CreateOrderSchema, CreateOrderDto,
   UpdateOrderStatusSchema, UpdateOrderStatusDto,
   MarkPaidSchema, MarkPaidDto,
+  PayLinkSchema, PayLinkDto,
 } from './dto/order.dto';
 
 @ApiTags('storefront-orders')
@@ -91,8 +92,18 @@ export class OrdersController {
   @Public()
   @Post(':id/pay-link')
   @ApiOperation({ summary: 'Create a hosted payment link for an unpaid order (N-Genius)' })
-  createPayLink(@Param('id') id: string) {
-    return this.ordersService.createNgeniusPaymentLink(id);
+  createPayLink(
+    @Param('id') id: string,
+    @Body(new ZodValidationPipe(PayLinkSchema)) dto: PayLinkDto,
+  ) {
+    return this.ordersService.createNgeniusPaymentLink(id, dto);
+  }
+
+  @Public()
+  @Get(':id/payment-status')
+  @ApiOperation({ summary: 'Poll a hosted payment (re-verifies with the gateway)' })
+  paymentStatus(@Param('id') id: string) {
+    return this.ordersService.getPaymentStatus(id);
   }
 
   @Public()

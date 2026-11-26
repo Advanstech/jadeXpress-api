@@ -109,6 +109,10 @@ export class EmailService {
     });
   }
 
+  /**
+   * Sent only after the gateway has captured the money — never at order
+   * creation, so the customer is never told an unpaid order is confirmed.
+   */
   async sendOrderConfirmation(data: {
     to: string;
     orderNumber: string;
@@ -116,26 +120,42 @@ export class EmailService {
     subtotalPesewas: number;
     shippingFeePesewas: number;
     totalPesewas: number;
+    paidPesewas?: number;
+    paymentMethod?: string;
     shippingAddress: { recipientName?: string; city?: string; region?: string; country?: string; street?: string };
   }) {
     const format = (p: number) => `₵${(p / 100).toFixed(2)}`;
     const itemsHtml = data.items
       .map((i) => `<tr><td>${i.name}</td><td>${i.quantity}</td><td>${format(i.pricePesewas)}</td></tr>`)
       .join('');
+    const paid = data.paidPesewas ?? data.totalPesewas;
+    const methodLabel =
+      data.paymentMethod === 'momo'
+        ? 'Mobile Money'
+        : data.paymentMethod === 'card'
+          ? 'card'
+          : (data.paymentMethod ?? 'your payment');
     const html = `
-      <h1>JadeXpress Order Confirmation</h1>
+      <h1>Payment received</h1>
       <p>Hi ${data.shippingAddress.recipientName ?? 'Customer'},</p>
-      <p>Thank you for your order <strong>#${data.orderNumber}</strong>.</p>
+      <p>We've received your payment of <strong>${format(paid)}</strong> by ${methodLabel} for order <strong>#${data.orderNumber}</strong>. Your order is confirmed and we're preparing it for delivery.</p>
+      <h2>Order summary</h2>
       <table border="1" cellpadding="8" style="border-collapse:collapse;">
         <tr><th>Item</th><th>Qty</th><th>Price</th></tr>
         ${itemsHtml}
       </table>
       <p>Subtotal: ${format(data.subtotalPesewas)}</p>
       <p>Shipping: ${format(data.shippingFeePesewas)}</p>
-      <p><strong>Total: ${format(data.totalPesewas)}</strong></p>
-      <p>Delivering to:<br/>${data.shippingAddress.street ?? ''}<br/>${data.shippingAddress.city ?? ''}, ${data.shippingAddress.region ?? ''}<br/>${data.shippingAddress.country ?? ''}</p>
+      <p><strong>Total paid: ${format(data.totalPesewas)}</strong></p>
+      <h2>Delivering to</h2>
+      <p>${data.shippingAddress.recipientName ?? ''}<br/>${data.shippingAddress.street ?? ''}<br/>${data.shippingAddress.city ?? ''}, ${data.shippingAddress.region ?? ''}<br/>${data.shippingAddress.country ?? ''}</p>
+      <p>Need to change the delivery details? Reply to this email with your order number.</p>
     `;
-    return this.sendEmail({ to: data.to, subject: `JadeXpress Order ${data.orderNumber} Confirmed`, html });
+    return this.sendEmail({
+      to: data.to,
+      subject: `JadeXpress — payment received for order #${data.orderNumber}`,
+      html,
+    });
   }
 
   private async sendEmail(params: { to: string; subject: string; html: string }) {

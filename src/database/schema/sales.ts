@@ -137,6 +137,14 @@ export const payments = pgTable('payment', {
   amountPesewas: integer('amount_pesewas').notNull(),
   reference: varchar('reference', { length: 100 }),
   status: paymentStatusEnum('status').notNull().default('paid'),
+  // How the money was verified — see migration 0016.
+  // gateway = API-confirmed (payment_intent captured), terminal = physical
+  // device slip, manual = cashier-typed reference.
+  source: varchar('source', { length: 20 }).notNull().default('manual'),
+  terminalId: varchar('terminal_id', { length: 50 }),
+  cardLast4: varchar('card_last4', { length: 4 }),
+  approvalCode: varchar('approval_code', { length: 30 }),
+  slipUrl: text('slip_url'),
   processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

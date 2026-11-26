@@ -73,6 +73,13 @@ export default () => ({
       realmName: process.env.NGENIUS_REALM ?? 'StanbicBankGhana',
       redirectUrl: process.env.NGENIUS_REDIRECT_URL,
       trackId: process.env.NGENIUS_TRACK_ID ?? 'jadexpress-pos',
+      // Optional comma list (uppercase) restricting the paypage, e.g. "VISA,MASTERCARD".
+      // Leave unset until the outlet actually advertises the methods (see
+      // GET /payments/gateway/capabilities) — naming an unprovisioned method
+      // makes order creation fail.
+      offerOnly: process.env.NGENIUS_OFFER_ONLY,
+      // Optional: set once Stanbic issues a signing secret for the callback.
+      webhookSecret: process.env.NGENIUS_WEBHOOK_SECRET,
     },
   },
 });

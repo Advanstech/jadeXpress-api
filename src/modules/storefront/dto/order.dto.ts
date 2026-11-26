@@ -35,7 +35,9 @@ export const CreateOrderSchema = z.object({
   items: z.array(OrderItemSchema).min(1),
   shippingFeePesewas: z.number().int().nonnegative().default(0),
   shippingAddress: ShippingAddressSchema,
-  paymentGateway: z.enum(['paystack', 'momo', 'stanbic', 'ngenius']).optional(),
+  // Gateway that will collect the money. 'stanbic' is no longer accepted —
+  // Stanbic Ghana collections run through the N-Genius rail.
+  paymentGateway: z.enum(['paystack', 'momo', 'ngenius']).optional(),
   paymentReference: z.string().optional(),
   notes: z.string().optional(),
 });
@@ -51,6 +53,19 @@ export const MarkPaidSchema = z.object({
   method: z.string().optional(),
 });
 
+/**
+ * Pay-link body — the checkout states which tender the customer chose so the
+ * intent records `channel` honestly (MoMo vs card). Omitted = card.
+ */
+export const PayLinkSchema = z
+  .object({
+    channel: z.enum(['card', 'momo']).default('card'),
+    phone: z.string().min(9).max(15).optional(),
+    network: z.enum(['MTN', 'Telecel', 'AT']).optional(),
+  })
+  .default({});
+
 export type CreateOrderDto = z.infer<typeof CreateOrderSchema>;
 export type UpdateOrderStatusDto = z.infer<typeof UpdateOrderStatusSchema>;
 export type MarkPaidDto = z.infer<typeof MarkPaidSchema>;
+export type PayLinkDto = z.infer<typeof PayLinkSchema>;

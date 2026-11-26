@@ -68,6 +68,13 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
           from jsonb_array_elements(${sales.tenderBreakdown}) tb
           where tb->>'type' = 'momo'
         ), 0) else 0 end), 0)`,
+        // Card portions of split tenders count toward the terminal settlement
+        // total the cashier reads off the bank terminal.
+        systemSplitCard: sql<number>`coalesce(sum(case when ${sales.tenderType} = 'split' then coalesce((
+          select sum((tb->>'amountPesewas')::int)
+          from jsonb_array_elements(${sales.tenderBreakdown}) tb
+          where tb->>'type' = 'card'
+        ), 0) else 0 end), 0)`,
       })
       .from(sales)
       .where(and(
@@ -103,7 +110,7 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
     return {
       systemCashTotal: Number(totals.systemCashTotal) + Number(totals.systemSplitCash),
       systemMomoTotal: Number(totals.systemMomoTotal) + Number(totals.systemSplitMomo),
-      systemCardTotal: Number(totals.systemCardTotal),
+      systemCardTotal: Number(totals.systemCardTotal) + Number(totals.systemSplitCard),
       systemTotal: Number(totals.systemTotal),
       systemSaleCount: Number(totals.systemSaleCount),
       systemRefundTotal: Number(refundTotals.total),
@@ -137,6 +144,9 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
             physicalCashCount: 0,
             denominations: [],
             momoConfirmed: 0,
+            terminalConfirmed: null,
+            terminalVariance: null,
+            terminalReportRef: null,
             cashVariance: 0,
             momoVariance: 0,
             varianceNotes: null,
@@ -203,7 +213,13 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
 
     const cashVariance = dto.physicalCashCount - expectedCash;
     const momoVariance = dto.momoConfirmed - expectedMomo;
-    const hasDiscrepancy = cashVariance !== 0 || momoVariance !== 0;
+    // Card money is captured on the bank's terminal, so the variance is the
+    // settlement total the cashier read off that terminal versus what the POS
+    // recorded. Null when the day was closed without a terminal figure.
+    const terminalVariance =
+      dto.terminalConfirmed != null ? dto.terminalConfirmed - totals.systemCardTotal : null;
+    const hasDiscrepancy =
+      cashVariance !== 0 || momoVariance !== 0 || (terminalVariance ?? 0) !== 0;
 
     // Floor staff close → pending manager approval.
     // Managers can close and approve immediately, but discrepancies still flag for review.
@@ -227,6 +243,9 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
         denominations: dto.denominations,
         momoConfirmed: dto.momoConfirmed,
         momoVariance,
+        terminalConfirmed: dto.terminalConfirmed ?? null,
+        terminalVariance,
+        terminalReportRef: dto.terminalReportRef ?? null,
         varianceNotes: dto.varianceNotes,
         closedById,
         closedAt: new Date(),
@@ -243,6 +262,7 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       status: updated.status,
       cashVariance,
       momoVariance,
+      terminalVariance,
     });
 
     await this.db.insert(auditLogs).values({
@@ -259,6 +279,10 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
         physicalCashCountPesewas: dto.physicalCashCount,
         cashVariancePesewas: cashVariance,
         momoVariancePesewas: momoVariance,
+        systemCardTotalPesewas: totals.systemCardTotal,
+        terminalConfirmedPesewas: dto.terminalConfirmed ?? null,
+        terminalVariancePesewas: terminalVariance,
+        terminalReportRef: dto.terminalReportRef ?? null,
       },
     });
 
@@ -447,6 +471,11 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
           from jsonb_array_elements(${sales.tenderBreakdown}) tb
           where tb->>'type' = 'momo'
         ), 0) else 0 end), 0)`,
+        systemSplitCard: sql<number>`coalesce(sum(case when ${sales.tenderType} = 'split' then coalesce((
+          select sum((tb->>'amountPesewas')::int)
+          from jsonb_array_elements(${sales.tenderBreakdown}) tb
+          where tb->>'type' = 'card'
+        ), 0) else 0 end), 0)`,
       })
       .from(sales)
       .where(and(
@@ -475,7 +504,7 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
     return {
       systemCashTotal: Number(totals.systemCashTotal) + Number(totals.systemSplitCash),
       systemMomoTotal: Number(totals.systemMomoTotal) + Number(totals.systemSplitMomo),
-      systemCardTotal: Number(totals.systemCardTotal),
+      systemCardTotal: Number(totals.systemCardTotal) + Number(totals.systemSplitCard),
       systemTotal: Number(totals.systemTotal),
       systemSaleCount: Number(totals.systemSaleCount),
       systemRefundTotal: Number(refundTotals.total),

@@ -18,6 +18,10 @@ export const CloseEodSchema = z.object({
   physicalCashCount: z.number().int().min(0),
   denominations: z.array(DenominationSchema).default([]),
   momoConfirmed: z.number().int().min(0).default(0),
+  // Total off the bank card terminal's settlement/Z-report. Omitted = not
+  // reconciled (recorded as null, not as zero).
+  terminalConfirmed: z.number().int().min(0).optional(),
+  terminalReportRef: z.string().max(100).optional(),
   varianceNotes: z.string().optional(),
 });
 

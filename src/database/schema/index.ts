@@ -19,6 +19,7 @@
  * 12. eod            (depends on organisation, staff)
  * 13. audit          (depends on organisation, staff)
  * 14. storefront     (depends on customers, inventory, organisation)
+ * 15. payment-intents (depends on stores, staff, customers)
  */
 
 export * from './enums';
@@ -38,4 +39,5 @@ export * from './eod';
 export * from './payroll';
 export * from './invoicing';
 export * from './payment-authorizations';
+export * from './payment-intents';
 export * from './audit';

@@ -1,6 +1,7 @@
 import {
   Injectable,
   Inject,
+  Logger,
   NotFoundException,
   ConflictException,
   BadRequestException,
@@ -23,14 +24,18 @@ import {
 } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { PaymentIntentsService, PaymentIntentRow } from '../payments/payment-intents.service';
 import type { CreateSaleDto, HoldSaleDto, VoidSaleDto } from './dto/sales.dto';
 import { randomBytes } from 'crypto';
 
 @Injectable()
 export class SalesService {
+  private readonly logger = new Logger(SalesService.name);
+
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly realtime: RealtimeGateway,
+    private readonly paymentIntents: PaymentIntentsService,
   ) {}
 
   // ── Create Sale (the hot path — must be fast & atomic) ─────────────────────
@@ -106,6 +111,24 @@ export class SalesService {
     }
     const change = Math.max(0, dto.tenderedPesewas - finalTotal);
 
+    // ── Tender provenance ─────────────────────────────────────────────────────
+    // Only a captured payment_intent may be recorded as `gateway`. A reference
+    // the cashier typed stays `manual`; a physical-terminal slip stays
+    // `terminal`. Reports rely on this to separate verified from attested money.
+    const isSplit = dto.tenderType === 'split' && dto.tenderBreakdown.length > 0;
+    const electronicTender = isSplit
+      ? dto.tenderBreakdown.filter((t) => t.type === 'momo' || t.type === 'card')
+      : [];
+    const gatewayAmount = isSplit
+      ? electronicTender.reduce((sum, t) => sum + t.amountPesewas, 0)
+      : finalTotal;
+
+    if (dto.paymentIntentId && gatewayAmount <= 0) {
+      throw new BadRequestException(
+        'A gateway payment needs a MoMo/card tender amount to match the intent',
+      );
+    }
+
     // Generate receipt number: JX-YYYYMMDD-XXXXXXXXXX
     // Uses crypto.randomBytes for collision-resistant uniqueness (10 hex chars = 40 bits)
     const receiptNumber = `JX-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(5).toString('hex').toUpperCase()}`;
@@ -114,6 +137,8 @@ export class SalesService {
     const pointsEarned = dto.customerId
       ? Math.floor((finalTotal / 100) * loyaltyRate)
       : 0;
+
+    let gatewayIntent: PaymentIntentRow | null = null;
 
     const createdSale = await this.db.transaction(async (tx) => {
       const [sale] = await tx.insert(sales).values({
@@ -170,16 +195,65 @@ export class SalesService {
 
       await tx.insert(saleItems).values(itemInserts);
 
-      if (dto.tenderType === 'split' && dto.tenderBreakdown.length > 0) {
+      // ── Gateway gate ──────────────────────────────────────────────────────
+      // Bind the captured intent to this sale inside the transaction. The
+      // update is conditional (captured + unattached + same store), so a
+      // replayed offline sync can never spend the same collection twice.
+      if (dto.paymentIntentId) {
+        gatewayIntent = await this.paymentIntents.consumeForSale(tx, {
+          intentId: dto.paymentIntentId,
+          saleId: sale.id,
+          storeId: dto.storeId,
+          amountPesewas: gatewayAmount,
+        });
+        // Over-collection would leave money in the merchant account with no
+        // corresponding tender line — surface it instead of hiding it.
+        if (gatewayIntent.amountPesewas > gatewayAmount) {
+          this.logger.warn(
+            `Intent ${gatewayIntent.reference} collected ${gatewayIntent.amountPesewas} pesewas but only ${gatewayAmount} was tendered on sale ${sale.id}`,
+          );
+        }
+        const [referenced] = await tx
+          .update(sales)
+          .set({
+            momoReference:
+              dto.tenderType === 'momo' || dto.tenderType === 'split'
+                ? gatewayIntent.gatewayOrderRef
+                : dto.momoReference,
+            cardReference: dto.tenderType === 'card' ? gatewayIntent.gatewayOrderRef : dto.cardReference,
+          })
+          .where(eq(sales.id, sale.id))
+          .returning();
+        // Keep the response in step with the row — the receipt shows this ref.
+        if (referenced) Object.assign(sale, referenced);
+      }
+
+      const slip = dto.terminal;
+      const paymentSource: 'gateway' | 'terminal' | 'manual' = gatewayIntent
+        ? 'gateway'
+        : slip
+          ? 'terminal'
+          : 'manual';
+      const manualReference = dto.momoReference ?? dto.cardReference ?? slip?.reference;
+
+      if (isSplit) {
         await tx.insert(payments).values(
-          dto.tenderBreakdown.map((t) => ({
-            saleId: sale.id,
-            storeId: dto.storeId,
-            method: t.type as any,
-            amountPesewas: t.amountPesewas,
-            reference: t.reference,
-            status: 'paid' as const,
-          })),
+          dto.tenderBreakdown.map((t) => {
+            const electronic = t.type === 'momo' || t.type === 'card';
+            return {
+              saleId: sale.id,
+              storeId: dto.storeId,
+              method: t.type as any,
+              amountPesewas: t.amountPesewas,
+              reference: electronic && gatewayIntent ? gatewayIntent.gatewayOrderRef : t.reference,
+              status: 'paid' as const,
+              source: electronic && gatewayIntent ? ('gateway' as const) : ('manual' as const),
+              terminalId: electronic ? slip?.terminalId : undefined,
+              cardLast4: electronic ? slip?.last4 : undefined,
+              approvalCode: electronic ? slip?.approvalCode : undefined,
+              slipUrl: electronic ? slip?.slipUrl : undefined,
+            };
+          }),
         );
       } else {
         await tx.insert(payments).values({
@@ -187,8 +261,13 @@ export class SalesService {
           storeId: dto.storeId,
           method: dto.tenderType as any,
           amountPesewas: finalTotal,
-          reference: dto.momoReference ?? dto.cardReference,
+          reference: gatewayIntent?.gatewayOrderRef ?? manualReference,
           status: 'paid',
+          source: paymentSource,
+          terminalId: slip?.terminalId,
+          cardLast4: slip?.last4,
+          approvalCode: slip?.approvalCode,
+          slipUrl: slip?.slipUrl,
         });
       }
 

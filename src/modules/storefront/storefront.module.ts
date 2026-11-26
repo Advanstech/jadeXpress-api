@@ -11,6 +11,7 @@ import { OrdersService } from './orders.service';
 import { ContactController } from './contact.controller';
 import { ContactService } from './contact.service';
 import { BranchesController } from './branches.controller';
+import { StorefrontPaymentsController } from './storefront-payments.controller';
 
 @Module({
   imports: [AuthModule, EmailModule, PaymentsModule],
@@ -20,6 +21,7 @@ import { BranchesController } from './branches.controller';
     OrdersController,
     ContactController,
     BranchesController,
+    StorefrontPaymentsController,
   ],
   providers: [
     StorefrontAuthService,

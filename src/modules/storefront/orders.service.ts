@@ -1,4 +1,4 @@
-import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { eq, and, desc, inArray, gte, ne, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
@@ -17,16 +17,35 @@ import type { CreateOrderDto, UpdateOrderStatusDto } from './dto/order.dto';
 import { EmailService } from '../email/email.service';
 import { PaymentsService } from '../payments/payments.service';
 import { NgeniusService } from '../payments/ngenius.service';
+import { PaymentIntentsService } from '../payments/payment-intents.service';
 
 @Injectable()
-export class OrdersService {
+export class OrdersService implements OnModuleInit {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly email: EmailService,
     private readonly payments: PaymentsService,
     private readonly ngenius: NgeniusService,
+    private readonly intents: PaymentIntentsService,
     private readonly config: ConfigService,
   ) {}
+
+  /**
+   * Gateway reconciliation: when an intent is captured (webhook or sweeper),
+   * confirm the matching storefront order without the customer's browser being
+   * involved. `markPaid` re-verifies with the bank and is idempotent.
+   */
+  onModuleInit() {
+    this.intents.registerCapturedHandler(async (intent) => {
+      if (!intent.storefrontOrderId || !intent.gatewayOrderRef) return;
+      await this.markPaid(
+        intent.storefrontOrderId,
+        intent.gatewayOrderRef,
+        'ngenius',
+        intent.channel === 'momo' ? 'momo' : 'card',
+      );
+    });
+  }
 
   private generateOrderNumber() {
     const now = new Date();
@@ -208,21 +227,11 @@ export class OrdersService {
       return order;
     });
 
-    const full = await this.getOrderById(order.id);
-
-    this.email
-      .sendOrderConfirmation({
-        to: order.email,
-        orderNumber: order.orderNumber,
-        items: full.items.map((i) => ({ name: i.name, quantity: i.quantity, pricePesewas: i.pricePesewas })),
-        subtotalPesewas: order.subtotalPesewas,
-        shippingFeePesewas: order.shippingFeePesewas,
-        totalPesewas: order.totalPesewas,
-        shippingAddress: dto.shippingAddress as any,
-      })
-      .catch((err) => console.error('Failed to send order confirmation email', err));
-
-    return full;
+    // No email here on purpose. An order only counts as confirmed once the
+    // money has actually arrived, so the confirmation is sent from markPaid
+    // (return-page poll, gateway webhook or the intents sweeper). markPaid is
+    // conditional + idempotent, so it fires exactly once per order.
+    return this.getOrderById(order.id);
   }
 
   async markPaid(orderId: string, reference: string, gateway: string, method?: string) {
@@ -242,10 +251,7 @@ export class OrdersService {
     // state via the reporting API; anything else requires manual confirmation.
     if (
       !reference ||
-      (gateway !== 'paystack' &&
-        gateway !== 'stanbic' &&
-        gateway !== 'advansis' &&
-        gateway !== 'ngenius')
+      (gateway !== 'paystack' && gateway !== 'ngenius')
     ) {
       throw new BadRequestException(
         'This payment method requires manual confirmation by our team',
@@ -271,11 +277,6 @@ export class OrdersService {
       }
       if (status.amount != null && status.amount < order.totalPesewas) {
         throw new BadRequestException('Payment amount does not match the order total');
-      }
-    } else if (gateway === 'stanbic' || gateway === 'advansis') {
-      const verification = await this.payments.verifyStanbic(reference);
-      if (verification.status !== 'success') {
-        throw new BadRequestException('Stanbic payment has not been completed');
       }
     }
 
@@ -331,15 +332,42 @@ export class OrdersService {
       return row;
     });
 
+    // Only the caller that actually flipped the order to paid sends the email —
+    // a replayed webhook or a second poll sees `updated === null` and stays quiet.
+    if (updated) {
+      const full = await this.getOrderById(orderId);
+      this.email
+        .sendOrderConfirmation({
+          to: full.email,
+          orderNumber: full.orderNumber,
+          items: full.items.map((i) => ({
+            name: i.name,
+            quantity: i.quantity,
+            pricePesewas: i.pricePesewas,
+          })),
+          subtotalPesewas: full.subtotalPesewas,
+          shippingFeePesewas: full.shippingFeePesewas,
+          totalPesewas: full.totalPesewas,
+          paidPesewas: full.totalPesewas,
+          paymentMethod: method,
+          shippingAddress: (full.shippingAddress ?? {}) as any,
+        })
+        .catch((err) => console.error('Failed to send order confirmation email', err));
+    }
+
     return updated ?? this.getOrderById(orderId);
   }
 
   /**
-   * Create an N-Genius hosted-payment link for an existing unpaid order.
-   * Stores the N-Genius order UUID in paymentReference so the return page
-   * can confirm via PUT /:id/pay without trusting client input.
+   * Create a gateway collection link for an existing unpaid order.
+   * Delegates to the payment-intent service so the storefront shares the same
+   * lifecycle as the POS: the reference we store is the gateway order UUID and
+   * `GET /storefront/orders/:id/payment-status` (or the webhook) confirms it.
    */
-  async createNgeniusPaymentLink(orderId: string) {
+  async createNgeniusPaymentLink(
+    orderId: string,
+    opts: { channel?: 'card' | 'momo'; phone?: string; network?: 'MTN' | 'Telecel' | 'AT' } = {},
+  ) {
     const order = await this.getOrderById(orderId);
     if (order.paymentStatus === 'paid') {
       throw new BadRequestException('Order is already paid');
@@ -349,27 +377,85 @@ export class OrdersService {
     }
 
     const appUrl = this.config.get<string>('storefront.appUrl') ?? 'http://localhost:3000';
-    const result = await this.ngenius.initializePayment({
-      amount: order.totalPesewas,
-      currency: 'GHS',
-      reference: order.orderNumber,
+    const channel = opts.channel ?? 'card';
+    const addr = (order.shippingAddress ?? {}) as Record<string, any>;
+    const intent = await this.intents.create({
+      channel,
+      amountPesewas: order.totalPesewas,
+      storefrontOrderId: order.id,
+      payerPhone: opts.phone,
+      payerNetwork: opts.network,
       email: order.email ?? undefined,
       description: `Order ${order.orderNumber} - JadeXpress`,
       redirectUrl: `${appUrl}/checkout/success/${order.orderNumber}?gw=ngenius`,
-      metadata: { orderId: order.id, orderNumber: order.orderNumber },
+      // Shown on the bank's page and used as the billing/shipping block that
+      // wallet methods require before the gateway will offer them.
+      merchantOrderReference: order.orderNumber,
+      customer: {
+        name: addr.recipientName ?? undefined,
+        email: order.email ?? undefined,
+        phone: addr.phone ?? opts.phone,
+        address: {
+          line1: addr.street ?? undefined,
+          city: addr.city ?? undefined,
+          region: addr.region ?? undefined,
+          countryCode: addr.country === 'Ghana' ? 'GH' : undefined,
+        },
+      },
     });
 
     await this.db
       .update(storefrontOrders)
       .set({
         paymentGateway: 'ngenius',
-        paymentReference: result.orderReference,
-        paymentMethod: 'card',
+        paymentReference: intent.gatewayOrderRef,
+        paymentMethod: channel,
         updatedAt: new Date(),
       })
       .where(eq(storefrontOrders.id, orderId));
 
-    return { paymentUrl: result.paymentUrl, orderReference: result.orderReference };
+    return {
+      paymentUrl: intent.paymentUrl,
+      orderReference: intent.gatewayOrderRef,
+      intentId: intent.id,
+      // Hosted page today — always 'redirect'. 'push' means the gateway can
+      // prompt the payer's handset directly (not enabled on this outlet yet).
+      delivery: intent.delivery,
+    };
+  }
+
+  /**
+   * Public poll for the checkout return page. Re-verifies with the gateway and
+   * confirms the order if the collection captured — including when the customer
+   * never made it back to the success page.
+   */
+  async getPaymentStatus(orderId: string) {
+    const order = await this.getOrderById(orderId);
+    if (order.paymentStatus === 'paid') {
+      return { paymentStatus: 'paid', intentStatus: 'captured', intentReference: order.paymentReference };
+    }
+
+    const intent = await this.intents.syncForStorefrontOrder(orderId);
+    if (!intent) {
+      return { paymentStatus: order.paymentStatus, intentStatus: null, intentReference: null };
+    }
+
+    let paymentStatus: string = order.paymentStatus;
+    if (intent.status === 'captured' && intent.gatewayOrderRef) {
+      const updated = await this.markPaid(
+        orderId,
+        intent.gatewayOrderRef,
+        'ngenius',
+        intent.channel === 'momo' ? 'momo' : 'card',
+      );
+      paymentStatus = (updated as any)?.paymentStatus ?? 'paid';
+    }
+
+    return {
+      paymentStatus,
+      intentStatus: intent.status,
+      intentReference: intent.reference,
+    };
   }
 
   async listByCustomer(customerId: string) {
