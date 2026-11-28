@@ -103,8 +103,21 @@ async function bootstrap() {
     // File upload routes register it locally via a scoped plugin instead.
 
     // ── CORS ───────────────────────────────────────────────────────────────
+    // Localhost origins (any port) are always allowed: authentication is
+    // Bearer-token based, never cookies, so a page on localhost carries no
+    // ambient authority — it cannot read another origin's stored tokens and
+    // gains nothing a direct curl could not do. This keeps the Flutter web
+    // harness and local development friction-free without weakening the
+    // production allowlist for real internet origins.
+    const isLocalhostOrigin = (origin: string) =>
+      /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
     app.enableCors({
-      origin: nodeEnv === 'production' ? corsOrigins : (origin, cb) => cb(null, true),
+      origin: (origin, cb) => {
+        if (!origin) return cb(null, true); // native apps, curl — no Origin header
+        if (nodeEnv !== 'production') return cb(null, true);
+        if (isLocalhostOrigin(origin)) return cb(null, true);
+        return cb(null, corsOrigins.includes(origin));
+      },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     });
