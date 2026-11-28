@@ -91,6 +91,11 @@ export class AuthService {
 
     if (!staff) throw new NotFoundException('Staff not found');
     if (!staff.isActive) throw new UnauthorizedException('Account is deactivated');
+    if (!staff.pinHash) {
+      throw new UnauthorizedException(
+        'PIN sign-in is not set up for this account. Use your password instead.',
+      );
+    }
 
     const now = new Date();
     if (staff.pinLockedUntil && new Date(staff.pinLockedUntil) > now) {
@@ -126,7 +131,9 @@ export class AuthService {
       .where(eq(staffProfile.id, dto.staffId))
       .limit(1);
 
-    if (!staff || !staff.isActive) return { valid: false, role: '' };
+    if (!staff || !staff.isActive || !staff.pinHash) {
+      return { valid: false, role: '' };
+    }
 
     const now = new Date();
     if (staff.pinLockedUntil && new Date(staff.pinLockedUntil) > now) {
