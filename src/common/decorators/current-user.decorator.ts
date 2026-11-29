@@ -6,6 +6,8 @@ export interface JwtPayload {
   role: string;
   storeId: string;   // empty string '' for customer tokens (no home store)
   type?: 'staff' | 'customer';
+  /** Session family this access token belongs to (see refresh_token.family_id). */
+  sid?: string;
   iat?: number;
   exp?: number;
 }

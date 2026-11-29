@@ -1,4 +1,4 @@
-import { Controller, Post, Put, Body, HttpCode, HttpStatus, Logger, Ip, Headers } from '@nestjs/common';
+import { Controller, Post, Put, Get, Delete, Body, Param, HttpCode, HttpStatus, Logger, Ip, Headers } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { z } from 'zod';
 import { AuthService } from './auth.service';
@@ -65,8 +65,12 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh access token' })
-  refresh(@Body(new ZodValidationPipe(RefreshTokenSchema)) dto: RefreshTokenDto) {
-    return this.authService.refresh(dto.refreshToken);
+  refresh(
+    @Body(new ZodValidationPipe(RefreshTokenSchema)) dto: RefreshTokenDto,
+    @Ip() ip: string,
+    @Headers('user-agent') userAgent?: string,
+  ) {
+    return this.authService.refresh(dto.refreshToken, { ip, userAgent });
   }
 
   @Post('logout')
@@ -74,6 +78,31 @@ export class AuthController {
   @ApiOperation({ summary: 'Revoke refresh token' })
   logout(@Body(new ZodValidationPipe(RefreshTokenSchema)) dto: RefreshTokenDto) {
     return this.authService.logout(dto.refreshToken);
+  }
+
+  // ── Sessions: one per device, managed from the phone ──────────────────────
+
+  @Get('sessions')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List the live signed-in devices for this account' })
+  sessions(@CurrentUser() user: JwtPayload) {
+    return this.authService.listSessions(user.sub, user.sid);
+  }
+
+  @Delete('sessions/:id')
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Sign out one device by session id' })
+  revokeSession(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.authService.revokeSession(user.sub, id);
+  }
+
+  @Post('sessions/revoke-others')
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Sign out every device except this one' })
+  revokeOtherSessions(@CurrentUser() user: JwtPayload) {
+    return this.authService.revokeOtherSessions(user.sub, user.sid);
   }
 
   @Put('change-pin')

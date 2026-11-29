@@ -63,6 +63,8 @@ const rosterSelect = {
   lastName: staffProfile.lastName,
   role: staffProfile.role,
   avatarUrl: staffProfile.avatarUrl,
+  // 4 or 6 — lets the phone auto-submit once the PIN is complete.
+  pinLength: staffProfile.pinLength,
   requiresPinChange: staffProfile.requiresPinChange,
   requiresPasswordChange: staffProfile.requiresPasswordChange,
 };

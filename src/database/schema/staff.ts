@@ -30,6 +30,10 @@ export const staffProfile = pgTable(
     phone: varchar('phone', { length: 30 }),
     role: userRoleEnum('role').notNull().default('cashier'),
     pinHash: varchar('pin_hash', { length: 255 }).notNull(),
+    // How many digits the PIN has (4 or 6). Null for legacy accounts that were
+    // hashed before this column existed — the first successful PIN sign-in
+    // records the real length, so the phone can auto-submit on the right digit.
+    pinLength: integer('pin_length'),
     passwordHash: varchar('password_hash', { length: 255 }),
     requiresPinChange: boolean('requires_pin_change').notNull().default(false),
     requiresPasswordChange: boolean('requires_password_change').notNull().default(false),
@@ -88,6 +92,15 @@ export const refreshTokens = pgTable('refresh_token', {
     .references(() => staffProfile.id, { onDelete: 'cascade' }),
   tokenHash: text('token_hash').notNull().unique(),
   deviceInfo: text('device_info'),
+  // Every sign-in opens a *session family*; rotating a token stays inside its
+  // family. That is what lets the till and the manager's phone stay signed in
+  // at the same time — a rotation (or a stale-token replay) can only ever end
+  // the session that caused it, never the other devices on the account.
+  familyId: uuid('family_id'),
+  rotatedFrom: uuid('rotated_from'),
+  userAgent: text('user_agent'),
+  ipAddress: text('ip_address'),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
