@@ -73,6 +73,7 @@ export class AuthController {
     return this.authService.refresh(dto.refreshToken, { ip, userAgent });
   }
 
+  @Public()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Revoke refresh token' })
