@@ -23,6 +23,7 @@ import {
   auditLogs,
 } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
+import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { PaymentIntentsService, PaymentIntentRow } from '../payments/payment-intents.service';
 import type { CreateSaleDto, HoldSaleDto, VoidSaleDto } from './dto/sales.dto';
@@ -473,16 +474,44 @@ export class SalesService {
   }
 
   // ── Get Sale ──────────────────────────────────────────────────────────────
-  async getSaleById(id: string, storeId?: string) {
+  async getSaleById(
+    id: string,
+    storeId?: string,
+    viewer?: { sub: string; role?: string },
+  ) {
+    const conditions = [eq(sales.id, id)];
+    if (storeId) conditions.push(eq(sales.storeId, storeId));
+    // Below supervisor level staff only ever open receipts they served.
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(sales.cashierId, viewer.sub));
+    }
+
     const sale = await this.db.query.sales.findFirst({
-      where: storeId ? and(eq(sales.id, id), eq(sales.storeId, storeId)) : eq(sales.id, id),
+      where: and(...conditions),
       with: { cashier: true },
     });
     if (!sale) throw new NotFoundException('Sale not found');
 
     const items = await this.db
-      .select()
+      .select({
+        id: saleItems.id,
+        saleId: saleItems.saleId,
+        productId: saleItems.productId,
+        batchId: saleItems.batchId,
+        quantity: saleItems.quantity,
+        unitPricePesewas: saleItems.unitPricePesewas,
+        discountAmountPesewas: saleItems.discountAmountPesewas,
+        lineTotalPesewas: saleItems.lineTotalPesewas,
+        productNameSnapshot: saleItems.productNameSnapshot,
+        productSkuSnapshot: saleItems.productSkuSnapshot,
+        createdAt: saleItems.createdAt,
+        // Current catalogue photo — sale rows only snapshot name/SKU/price, so
+        // the receipt has to borrow the product record to show the pack shot.
+        imageUrl: products.imageUrl,
+        images: products.images,
+      })
       .from(saleItems)
+      .leftJoin(products, eq(saleItems.productId, products.id))
       .where(eq(saleItems.saleId, id));
 
     return { ...sale, items };
@@ -492,6 +521,7 @@ export class SalesService {
   async listSales(
     storeId: string,
     query: PaginationDto & { from?: string; to?: string; cashierId?: string; status?: string; search?: string },
+    viewer?: { sub: string; role?: string },
   ) {
     const { page, limit, from, to, cashierId: cId, status, search } = query;
     const offset = (page - 1) * limit;
@@ -499,7 +529,13 @@ export class SalesService {
     const conditions = [eq(sales.storeId, storeId)];
     if (from) conditions.push(gte(sales.createdAt, new Date(from)));
     if (to) conditions.push(lte(sales.createdAt, new Date(to)));
-    if (cId) conditions.push(eq(sales.cashierId, cId));
+    // Managers and above see the whole branch (and may narrow to one cashier);
+    // everyone else is pinned to their own receipts — never trust the query.
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(sales.cashierId, viewer.sub));
+    } else if (cId) {
+      conditions.push(eq(sales.cashierId, cId));
+    }
     if (status) conditions.push(eq(sales.status, status as any));
     if (search) conditions.push(ilike(sales.receiptNumber, `%${search}%`));
 

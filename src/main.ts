@@ -75,8 +75,17 @@ async function bootstrap() {
       max: (req) => {
         // Stricter buckets for auth (brute force), AI (paid upstream calls)
         // and the staff email lookup (enumeration surface).
+        // Every till and phone in a branch shares one public IP, so the auth
+        // bucket is charged by the whole shop. Only routes that verify a
+        // secret are brute-force surfaces; a rotated refresh token is a
+        // 122-bit opaque value, and a client that fires several 401s at once
+        // must never spend the bucket the next sign-in needs.
+        if (req.url?.startsWith(`/${apiPrefix}/auth/`)) {
+          if (req.url.includes('/auth/refresh')) return 120;
+          if (req.url.includes('/auth/logout')) return 60;
+          return 20;
+        }
         if (
-          req.url?.startsWith(`/${apiPrefix}/auth/`) ||
           req.url?.startsWith(`/${apiPrefix}/ai/`) ||
           req.url?.startsWith(`/${apiPrefix}/staff/lookup`)
         ) {

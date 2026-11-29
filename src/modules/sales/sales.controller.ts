@@ -57,7 +57,7 @@ export class SalesController {
   @Get(':id')
   @ApiOperation({ summary: 'Get sale by ID with line items' })
   getSale(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.salesService.getSaleById(id, user.storeId);
+    return this.salesService.getSaleById(id, user.storeId, user);
   }
 
   @Get()
@@ -66,7 +66,7 @@ export class SalesController {
     @CurrentUser() user: JwtPayload,
     @Query(new ZodValidationPipe(SaleQuerySchema)) query: any,
   ) {
-    return this.salesService.listSales(user.storeId, query);
+    return this.salesService.listSales(user.storeId, query, user);
   }
 
   @Patch('hold')

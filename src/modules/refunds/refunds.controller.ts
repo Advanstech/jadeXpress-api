@@ -19,13 +19,13 @@ export class RefundsController {
     @CurrentUser() user: JwtPayload,
     @Query(new ZodValidationPipe(PaginationSchema)) query: any,
   ) {
-    return this.refundsService.list(user.storeId, query);
+    return this.refundsService.list(user.storeId, query, user);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Get refund details with line items' })
   getById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.refundsService.getById(id, user.storeId);
+    return this.refundsService.getById(id, user.storeId, user);
   }
 
   @Post()

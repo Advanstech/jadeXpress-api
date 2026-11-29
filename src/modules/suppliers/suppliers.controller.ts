@@ -24,7 +24,7 @@ import type {
   UpdatePurchaseOrderItemsDto,
 } from './dto/suppliers.dto';
 
-import { CROSS_BRANCH_ROLES } from '../../common/utils/branch-scope';
+import { CROSS_BRANCH_ROLES, isCrossBranchRole } from '../../common/utils/branch-scope';
 
 @ApiTags('suppliers')
 @ApiBearerAuth()
@@ -63,7 +63,12 @@ export class SuppliersController {
     @Query(new ZodValidationPipe(PaginationSchema)) query: any,
     @Query('storeId') storeId?: string,
   ) {
-    const targetStoreId = storeId === 'all' ? null : (storeId && storeId !== 'current' ? storeId : user.storeId);
+    // Only cross-branch roles may widen the PO scope to other stores.
+    const targetStoreId = !isCrossBranchRole(user.role)
+      ? user.storeId
+      : storeId === 'all'
+        ? null
+        : (storeId && storeId !== 'current' ? storeId : user.storeId);
     return this.suppliersService.listPurchaseOrders(targetStoreId, query);
   }
 

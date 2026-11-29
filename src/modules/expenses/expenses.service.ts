@@ -3,6 +3,7 @@ import { eq, and, gte, lte, desc, sql, or, isNull } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { expenses, expenseCategories, ledgerEntries, staffProfile } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
+import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import type { CreateExpenseCategoryDto, CreateExpenseDto, UpdateExpenseDto } from './dto/expenses.dto';
 
 @Injectable()
@@ -24,6 +25,7 @@ export class ExpensesService {
   async list(
     storeId: string | null | undefined,
     query: PaginationDto & { categoryId?: string; from?: string; to?: string },
+    viewer?: { sub: string; role?: string },
   ) {
     const { page, limit, from, to, categoryId } = query;
     const offset = (page - 1) * limit;
@@ -33,6 +35,11 @@ export class ExpensesService {
     if (from) conditions.push(gte(expenses.expenseDate, new Date(from)));
     if (to) conditions.push(lte(expenses.expenseDate, new Date(to)));
     if (categoryId) conditions.push(eq(expenses.categoryId, categoryId));
+    // Managers and above audit every expense in the branch; floor staff only
+    // see the ones they logged themselves.
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(expenses.recordedById, viewer.sub));
+    }
 
     const where = conditions.length > 0 ? and(...conditions) : undefined;
 
@@ -67,9 +74,12 @@ export class ExpensesService {
     return paginate(flattened, Number(count), page, limit);
   }
 
-  async getById(id: string, storeId?: string) {
+  async getById(id: string, storeId?: string, viewer?: { sub: string; role?: string }) {
     const conditions = [eq(expenses.id, id)];
     if (storeId) conditions.push(eq(expenses.storeId, storeId));
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(expenses.recordedById, viewer.sub));
+    }
     const [expense] = await this.db.query.expenses.findFirst({
       where: and(...conditions),
       with: {

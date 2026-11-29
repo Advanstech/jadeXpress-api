@@ -92,7 +92,7 @@ export class EodController {
   @Roles('manager', 'supervisor', 'owner', 'cashier', 'pharmacist', 'root', 'super_admin', 'head_pharmacist', 'stock_officer')
   @ApiOperation({ summary: 'Shift detail with staff/closer/approver metadata' })
   getShift(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.eodService.getShift(id, user.storeId);
+    return this.eodService.getShift(id, user.storeId, user);
   }
 
   @Post('shifts/:id/approve')

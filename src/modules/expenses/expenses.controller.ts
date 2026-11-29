@@ -11,6 +11,7 @@ import {
   UpdateExpenseSchema, UpdateExpenseDto,
 } from './dto/expenses.dto';
 import { z } from 'zod';
+import { isCrossBranchRole } from '../../common/utils/branch-scope';
 
 const ExpenseQuerySchema = PaginationSchema.extend({
   categoryId: z.string().uuid().optional(),
@@ -62,13 +63,19 @@ export class ExpensesController {
     @Query(new ZodValidationPipe(ExpenseQuerySchema)) query: any,
     @Query('storeId') storeId?: string,
   ) {
-    const targetStoreId = storeId === 'all' ? null : (storeId && storeId !== 'current' ? storeId : user.storeId);
-    return this.expensesService.list(targetStoreId, query);
+    // Only cross-branch roles may widen the scope; everyone else is pinned to
+    // their own store no matter what they pass.
+    const targetStoreId = !isCrossBranchRole(user.role)
+      ? user.storeId
+      : storeId === 'all'
+        ? null
+        : (storeId && storeId !== 'current' ? storeId : user.storeId);
+    return this.expensesService.list(targetStoreId, query, user);
   }
 
   @Get(':id')
   getById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.expensesService.getById(id, user.storeId);
+    return this.expensesService.getById(id, user.storeId, user);
   }
 
   @Post()

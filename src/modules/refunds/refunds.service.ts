@@ -15,6 +15,7 @@ import {
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
 import type { CreateRefundDto } from './dto/refunds.dto';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 
 @Injectable()
 export class RefundsService {
@@ -23,10 +24,22 @@ export class RefundsService {
     private readonly realtime: RealtimeGateway,
   ) {}
 
-  async list(storeId: string, query: PaginationDto) {
+  async list(
+    storeId: string,
+    query: PaginationDto,
+    viewer?: { sub: string; role?: string },
+  ) {
     const { page, limit } = query;
     const offset = (page - 1) * limit;
-    const where = eq(refundRequests.storeId, storeId);
+    // Managers and above audit the whole branch; floor staff only see the
+    // refunds they raised themselves.
+    const where =
+      viewer && !canViewAllStaffWork(viewer.role)
+        ? and(
+            eq(refundRequests.storeId, storeId),
+            eq(refundRequests.initiatedById, viewer.sub),
+          )
+        : eq(refundRequests.storeId, storeId);
 
     const [data, [{ count }]] = await Promise.all([
       this.db.select().from(refundRequests).where(where)
@@ -36,9 +49,12 @@ export class RefundsService {
     return paginate(data, Number(count), page, limit);
   }
 
-  async getById(id: string, storeId?: string) {
+  async getById(id: string, storeId?: string, viewer?: { sub: string; role?: string }) {
     const conditions = [eq(refundRequests.id, id)];
     if (storeId) conditions.push(eq(refundRequests.storeId, storeId));
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(refundRequests.initiatedById, viewer.sub));
+    }
     const [refund] = await this.db
       .select()
       .from(refundRequests)

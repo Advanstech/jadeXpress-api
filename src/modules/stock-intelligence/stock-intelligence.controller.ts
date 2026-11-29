@@ -5,6 +5,7 @@ import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.de
 import { Roles } from '../../common/decorators/roles.decorator';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
+import { isCrossBranchRole } from '../../common/utils/branch-scope';
 
 const ForecastQuerySchema = z.object({
   productId: z.string().uuid(),
@@ -39,7 +40,12 @@ export class StockIntelligenceController {
   @Get('expiry-risk')
   @ApiOperation({ summary: 'Expiry risk report — batches expiring within 90 days' })
   getExpiryRisk(@CurrentUser() user: JwtPayload, @Query('storeId') storeId?: string) {
-    const targetStoreId = storeId === 'all' ? null : (storeId && storeId !== 'current' ? storeId : user.storeId);
+    // Only cross-branch roles may look beyond their own store.
+    const targetStoreId = !isCrossBranchRole(user.role)
+      ? user.storeId
+      : storeId === 'all'
+        ? null
+        : (storeId && storeId !== 'current' ? storeId : user.storeId);
     return this.service.getExpiryRiskReport(targetStoreId);
   }
 
@@ -49,7 +55,8 @@ export class StockIntelligenceController {
     @CurrentUser() user: JwtPayload,
     @Query('storeId') storeId?: string,
   ) {
-    return this.service.getTransferRecommendations(storeId || user.storeId);
+    const target = !isCrossBranchRole(user.role) ? user.storeId : storeId || user.storeId;
+    return this.service.getTransferRecommendations(target);
   }
 
   @Post('upsell')

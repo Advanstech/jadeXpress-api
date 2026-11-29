@@ -159,23 +159,42 @@ export class AuthService {
     const expiresIn = this.config.getOrThrow<string>('jwt.refreshExpiresIn');
     const days = parseInt(expiresIn.replace(/\D/g, ''), 10) || 7;
     const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-    const replaced = await this.db.transaction(async (tx) => {
-      const rows = await tx
+
+    const rotated = await this.db.transaction(async (tx) => {
+      // Retire the token that was just presented. The row is kept — with its
+      // original hash — so a genuine replay of it is still detectable below.
+      const retired = await tx
         .update(refreshTokens)
-        .set({ tokenHash, revokedAt: new Date(), expiresAt })
-        .where(and(eq(refreshTokens.id, stored.id), isNull(refreshTokens.revokedAt)))
+        .set({ revokedAt: new Date() })
+        .where(
+          and(eq(refreshTokens.id, stored.id), isNull(refreshTokens.revokedAt)),
+        )
         .returning({ id: refreshTokens.id });
-      if (!rows.length) return [];
+      if (!retired.length) return false;
+
+      // One live session per staff member: signing in on the phone retires the
+      // till's token, and vice versa. Sweep before inserting, never after —
+      // the replacement must not be revoked the instant it is created.
       await tx
         .update(refreshTokens)
         .set({ revokedAt: new Date() })
-        .where(and(
-          eq(refreshTokens.staffId, stored.staffId),
-          isNull(refreshTokens.revokedAt),
-        ));
-      return rows;
+        .where(
+          and(
+            eq(refreshTokens.staffId, stored.staffId),
+            isNull(refreshTokens.revokedAt),
+          ),
+        );
+
+      await tx.insert(refreshTokens).values({
+        staffId: stored.staffId,
+        tokenHash,
+        expiresAt,
+        deviceInfo: stored.deviceInfo,
+      });
+      return true;
     });
-    if (!replaced.length) throw new UnauthorizedException('Invalid or expired refresh token');
+
+    if (!rotated) throw new UnauthorizedException('Invalid or expired refresh token');
     return { token, tokenHash, expiresAt };
   }
 

@@ -4,6 +4,7 @@ import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { eodRecords, eodShifts, sales, refundRequests, expenses, auditLogs, staffProfile } from '../../database/schema';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
+import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import type { InitEodDto, CloseEodDto, CloseShiftDto, ListShiftsDto } from './dto/eod.dto';
 
 function isManager(role?: string) {
@@ -812,7 +813,12 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
     return paginate(mapped, Number(count), page, limit);
   }
 
-  async getShift(id: string, storeId: string) {
+  async getShift(id: string, storeId: string, viewer?: { sub: string; role?: string }) {
+    const conditions = [eq(eodShifts.id, id), eq(eodShifts.storeId, storeId)];
+    // Floor staff may only open their own shift record.
+    if (viewer && !canViewAllStaffWork(viewer.role)) {
+      conditions.push(eq(eodShifts.staffId, viewer.sub));
+    }
     const [row] = await this.db
       .select({
         shift: eodShifts,
@@ -822,7 +828,7 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       })
       .from(eodShifts)
       .leftJoin(staffProfile, eq(eodShifts.staffId, staffProfile.id))
-      .where(and(eq(eodShifts.id, id), eq(eodShifts.storeId, storeId)))
+      .where(and(...conditions))
       .limit(1);
     if (!row) throw new NotFoundException('Shift record not found');
 
