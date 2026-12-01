@@ -22,6 +22,10 @@ import {
   purchaseOrders,
 } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
+import { resolveStorefrontStoreId } from '../../common/utils/storefront-store';
+// Value import, not `import type`: the constructor param type is read from
+// decorator metadata at runtime, and an erased import resolves to `Function`.
+import { ConfigService } from '@nestjs/config';
 import type {
   CreateProductDto,
   UpdateProductDto,
@@ -50,6 +54,7 @@ export class InventoryService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly realtime: RealtimeGateway,
+    private readonly config: ConfigService,
   ) {}
 
   // ── Categories ────────────────────────────────────────────────────────────
@@ -270,6 +275,12 @@ export class InventoryService {
 
     const whereClause = and(...conditions);
 
+    // Stock advertised on the storefront is the stock of the ONE store that
+    // fulfils online orders — the same store POST /storefront/orders reserves
+    // from. Summing every branch here used to advertise units we could not
+    // ship, so checkout failed on products that looked in stock.
+    const fulfilmentStoreId = await resolveStorefrontStoreId(this.db, this.config);
+
     let query$ = this.db
       .select({
         product: products,
@@ -278,7 +289,12 @@ export class InventoryService {
       })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
-      .leftJoin(stockItems, eq(stockItems.productId, products.id))
+      .leftJoin(
+        stockItems,
+        fulfilmentStoreId
+          ? and(eq(stockItems.productId, products.id), eq(stockItems.storeId, fulfilmentStoreId))
+          : eq(stockItems.productId, products.id),
+      )
       .where(whereClause)
       .groupBy(products.id, categories.id)
       .$dynamic();
@@ -320,7 +336,12 @@ export class InventoryService {
               .select({ id: products.id })
               .from(products)
               .leftJoin(categories, eq(products.categoryId, categories.id))
-              .leftJoin(stockItems, eq(stockItems.productId, products.id))
+              .leftJoin(
+                stockItems,
+                fulfilmentStoreId
+                  ? and(eq(stockItems.productId, products.id), eq(stockItems.storeId, fulfilmentStoreId))
+                  : eq(stockItems.productId, products.id),
+              )
               .where(whereClause)
               .groupBy(products.id)
               .having(sql`COALESCE(SUM(${stockItems.quantityOnHand}), 0) > 0`)
@@ -374,6 +395,8 @@ export class InventoryService {
   async getPublicProductBySlug(slugOrId: string) {
     // Storefront cards link slug-less products to /product/[uuid] — accept both
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(slugOrId);
+    // Same store as the catalogue list and the checkout reservation.
+    const fulfilmentStoreId = await resolveStorefrontStoreId(this.db, this.config);
     const [row] = await this.db
       .select({
         product: products,
@@ -382,7 +405,12 @@ export class InventoryService {
       })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
-      .leftJoin(stockItems, eq(stockItems.productId, products.id))
+      .leftJoin(
+        stockItems,
+        fulfilmentStoreId
+          ? and(eq(stockItems.productId, products.id), eq(stockItems.storeId, fulfilmentStoreId))
+          : eq(stockItems.productId, products.id),
+      )
       .where(isUuid ? or(eq(products.id, slugOrId), eq(products.slug, slugOrId)) : eq(products.slug, slugOrId))
       .groupBy(products.id, categories.id)
       .limit(1);

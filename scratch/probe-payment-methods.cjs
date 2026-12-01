@@ -57,6 +57,19 @@ for (const line of fs.readFileSync(path.join(__dirname, '..', '.env'), 'utf8').s
       2,
     ),
   );
+
+  // Close the probe order: an unpaid link stays payable until it expires.
+  if (json?.reference) {
+    const cancel = await fetch(`${base}/transactions/outlets/${outlet}/orders/${json.reference}/cancel`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/vnd.ni-payment.v2+json',
+        Accept: 'application/vnd.ni-payment.v2+json',
+      },
+    });
+    console.log(`cancelled probe order: HTTP ${cancel.status}`);
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);

@@ -78,6 +78,10 @@ export default () => ({
       // GET /payments/gateway/capabilities) — naming an unprovisioned method
       // makes order creation fail.
       offerOnly: process.env.NGENIUS_OFFER_ONLY,
+      // Optional comma list of host suffixes the hosted paypage may live on,
+      // e.g. "paypage.stanbicbank.com.gh,paypage.sandbox.stanbicbank.com.gh".
+      // Derived from baseUrl when unset; the POS blocks any other host.
+      payHosts: process.env.NGENIUS_PAY_HOSTS,
       // Optional: set once Stanbic issues a signing secret for the callback.
       webhookSecret: process.env.NGENIUS_WEBHOOK_SECRET,
     },

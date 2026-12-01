@@ -125,11 +125,37 @@ export class PaymentsController {
       supportsPush: this.ngeniusService.supportsPush('momo'),
       methods: families,
       mobileMoneyAvailable: walletMethods.length > 0,
+      // Where a hosted payment link may live. The POS refuses to open a link
+      // on any other host, so card/MoMo collection always ends at the bank.
+      paymentHosts: this.ngeniusService.allowedPayHosts(),
       observedAt: caps?.observedAt ?? null,
       note: families
         ? null
         : 'No order has been created since the API started — create one to observe the outlet configuration.',
     };
+  }
+
+  /**
+   * Captured payments this branch still owes a sale for. A till whose sale POST
+   * failed (or died) after the customer had already paid asks this before it
+   * starts a new collection, so nobody is charged twice. Declared before
+   * `intents/:id` — that route parses a UUID and would reject this path.
+   */
+  @Get('intents/recoverable')
+  @ApiOperation({ summary: 'Captured intents with no sale attached (lost-connection recovery)' })
+  async recoverableIntents(
+    @CurrentUser() user: JwtPayload,
+    @Query('amountPesewas') amountPesewas?: string,
+    @Query('channel') channel?: string,
+  ) {
+    const parsed = amountPesewas ? Number(amountPesewas) : NaN;
+    const rows = await this.intents.findRecoverable({
+      storeId: user.storeId,
+      // Only offer an intent that covers the bill it is being offered for.
+      amountPesewas: Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined,
+      channel: channel === 'card' || channel === 'momo' ? channel : undefined,
+    });
+    return { intents: rows.map((row) => this.present(row)) };
   }
 
   /** Poll target for the POS "awaiting customer approval" modal. */

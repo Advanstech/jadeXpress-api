@@ -42,9 +42,25 @@ export const CreateOrderSchema = z.object({
   notes: z.string().optional(),
 });
 
+/**
+ * Courier block the admin edits as the parcel moves. It is merged into
+ * `shippingAddress.courier` (jsonb) — the same object the customer tracking
+ * page renders — so one write updates both surfaces and no migration is
+ * needed. `null` (or an empty string) clears that one key.
+ */
+export const CourierSchema = z.object({
+  provider: z.string().max(80).optional().nullable(),
+  service: z.string().max(80).optional().nullable(),
+  trackingNumber: z.string().max(80).optional().nullable(),
+  eta: z.string().max(80).optional().nullable(),
+  dispatchedAt: z.string().optional().nullable(),
+  deliveredAt: z.string().optional().nullable(),
+});
+
 export const UpdateOrderStatusSchema = z.object({
   status: z.enum(['pending', 'processing', 'shipped', 'delivered', 'cancelled']),
-  note: z.string().optional(),
+  note: z.string().max(500).optional(),
+  courier: CourierSchema.optional(),
 });
 
 export const MarkPaidSchema = z.object({
@@ -66,6 +82,7 @@ export const PayLinkSchema = z
   .default({});
 
 export type CreateOrderDto = z.infer<typeof CreateOrderSchema>;
+export type CourierDto = z.infer<typeof CourierSchema>;
 export type UpdateOrderStatusDto = z.infer<typeof UpdateOrderStatusSchema>;
 export type MarkPaidDto = z.infer<typeof MarkPaidSchema>;
 export type PayLinkDto = z.infer<typeof PayLinkSchema>;

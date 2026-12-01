@@ -10,10 +10,10 @@ import {
   stockBatches,
   stockMovements,
   ledgerEntries,
-  stores,
   organisation,
 } from '../../database/schema';
 import type { CreateOrderDto, UpdateOrderStatusDto } from './dto/order.dto';
+import { resolveStorefrontStoreId } from '../../common/utils/storefront-store';
 import { EmailService } from '../email/email.service';
 import { PaymentsService } from '../payments/payments.service';
 import { NgeniusService } from '../payments/ngenius.service';
@@ -55,20 +55,30 @@ export class OrdersService implements OnModuleInit {
   }
 
   // The physical store that fulfils online orders and whose stock pool the
-  // storefront sells from. Configurable via STOREFRONT_STORE_ID; falls back
-  // to the first active store (single-branch default).
+  // storefront sells from. Shared with the public catalogue (inventory service)
+  // so "in stock on the site" and "can be reserved at checkout" can never
+  // disagree again. Order of preference lives in resolveStorefrontStoreId().
   private async resolveFulfilmentStoreId(): Promise<string> {
-    const configured = this.config.get<string>('storefront.storeId');
-    if (configured) return configured;
-    const [store] = await this.db
-      .select({ id: stores.id })
-      .from(stores)
-      .where(eq(stores.status, 'active'))
-      .limit(1);
-    if (!store) {
+    const storeId = await resolveStorefrontStoreId(this.db, this.config);
+    if (!storeId) {
       throw new BadRequestException('No active store configured to fulfil online orders');
     }
-    return store.id;
+    return storeId;
+  }
+
+  /**
+   * Public storefront origin. Must stay a public http(s) URL: the gateway
+   * rejects a localhost return url with 422 `invalidRedirectUrl`.
+   */
+  private storefrontUrl(): string {
+    return (this.config.get<string>('storefront.appUrl') ?? 'http://localhost:3000').replace(/\/$/, '');
+  }
+
+  /** Absolute tracking link — the number and email are already known at capture. */
+  private trackUrl(orderNumber: string, email: string | null): string {
+    const base = `${this.storefrontUrl()}/track-order`;
+    if (!email) return base;
+    return `${base}?order=${encodeURIComponent(orderNumber)}&email=${encodeURIComponent(email)}`;
   }
 
   async createOrder(customerId: string | null, dto: CreateOrderDto) {
@@ -350,6 +360,7 @@ export class OrdersService implements OnModuleInit {
           totalPesewas: full.totalPesewas,
           paidPesewas: full.totalPesewas,
           paymentMethod: method,
+          trackUrl: this.trackUrl(full.orderNumber, full.email),
           shippingAddress: (full.shippingAddress ?? {}) as any,
         })
         .catch((err) => console.error('Failed to send order confirmation email', err));
@@ -376,7 +387,7 @@ export class OrdersService implements OnModuleInit {
       throw new BadRequestException('Order cannot be paid in its current state');
     }
 
-    const appUrl = this.config.get<string>('storefront.appUrl') ?? 'http://localhost:3000';
+    const appUrl = this.storefrontUrl();
     const channel = opts.channel ?? 'card';
     const addr = (order.shippingAddress ?? {}) as Record<string, any>;
     const intent = await this.intents.create({
@@ -387,6 +398,13 @@ export class OrdersService implements OnModuleInit {
       payerNetwork: opts.network,
       email: order.email ?? undefined,
       description: `Order ${order.orderNumber} - JadeXpress`,
+      // A shopper is not a cashier: they fetch a card, hunt for their CVV, maybe
+      // ring the bank. The POS default of 10 minutes expired the link mid-payment
+      // and the sweeper then closed the order at the bank, so the card was
+      // declined with "payment has not been accepted" on an order we had killed.
+      // An hour is still short enough that a stale link cannot be paid by accident,
+      // and a capture after it is still picked up by the intent sync.
+      ttlMinutes: 60,
       redirectUrl: `${appUrl}/checkout/success/${order.orderNumber}?gw=ngenius`,
       // Shown on the bank's page and used as the billing/shipping block that
       // wallet methods require before the gateway will offer them.
@@ -523,9 +541,45 @@ export class OrdersService implements OnModuleInit {
       );
     }
 
+    const previousStatus = order.status;
+    const now = new Date().toISOString();
+
+    // Courier metadata lives inside the shipping address (jsonb) because that
+    // is the object the customer tracking page already reads. Only the keys the
+    // admin actually sent are touched, so flipping a status alone can never
+    // wipe a waybill number someone already typed.
+    const address = { ...((order.shippingAddress ?? {}) as Record<string, unknown>) };
+    const courier: Record<string, string> = {
+      ...((address.courier as Record<string, string> | null | undefined) ?? {}),
+    };
+    for (const [key, value] of Object.entries(dto.courier ?? {})) {
+      if (value === undefined) continue;
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text) courier[key] = text;
+      else delete courier[key];
+    }
+    // Milestones are stamped once — editing the courier later must not rewrite
+    // when the parcel actually left or arrived.
+    if (dto.status === 'shipped' && !courier.dispatchedAt) courier.dispatchedAt = now;
+    if (dto.status === 'delivered' && !courier.deliveredAt) courier.deliveredAt = now;
+
+    const shippingAddress = {
+      ...address,
+      courier: Object.keys(courier).length > 0 ? courier : null,
+    } as typeof order.shippingAddress;
+
+    // A courier edit without a status change is still history worth showing, but
+    // it must not read as "Confirmed — preparing" in the customer timeline. It
+    // gets its own neutral key instead of reusing the current status.
+    const statusChanged = dto.status !== previousStatus;
+    const entryStatus = statusChanged ? dto.status : 'delivery_update';
+    const entryNote =
+      dto.note?.trim() ||
+      (statusChanged ? this.statusNote(dto.status, courier) : 'Delivery details updated');
+
     const timeline = [
       ...(order.timeline ?? []),
-      { status: dto.status, note: dto.note ?? '', createdAt: new Date().toISOString() },
+      { status: entryStatus, note: entryNote, createdAt: now },
     ];
 
     // Cancelling releases the reserved stock back to the fulfilment store.
@@ -536,7 +590,7 @@ export class OrdersService implements OnModuleInit {
         // skips restocking entirely (prevents double stock release).
         const [claimed] = await tx
           .update(storefrontOrders)
-          .set({ status: dto.status, timeline, updatedAt: new Date() })
+          .set({ status: dto.status, timeline, shippingAddress, updatedAt: new Date() })
           .where(and(eq(storefrontOrders.id, id), ne(storefrontOrders.status, 'cancelled')))
           .returning();
         if (!claimed) return null;
@@ -601,22 +655,78 @@ export class OrdersService implements OnModuleInit {
 
     const [updated] = await this.db
       .update(storefrontOrders)
-      .set({ status: dto.status, timeline, updatedAt: new Date() })
+      .set({ status: dto.status, timeline, shippingAddress, updatedAt: new Date() })
       .where(eq(storefrontOrders.id, id))
       .returning();
+
+    // Keep the customer in the loop the moment the parcel moves. Fire and
+    // forget: a mail outage must not turn a saved status change into a 500.
+    if (
+      updated &&
+      updated.status !== previousStatus &&
+      (updated.status === 'shipped' || updated.status === 'delivered')
+    ) {
+      this.email
+        .sendDeliveryUpdate({
+          to: updated.email,
+          customerName: shippingAddress?.recipientName,
+          orderNumber: updated.orderNumber,
+          status: updated.status,
+          courier: shippingAddress?.courier ?? null,
+          note: dto.note?.trim() || undefined,
+          trackUrl: this.trackUrl(updated.orderNumber, updated.email),
+        })
+        .catch((err) => console.error('Failed to send delivery update email', err));
+    }
 
     return updated;
   }
 
-  async listAll(status?: string) {
-    if (status) {
-      return this.db
-        .select()
-        .from(storefrontOrders)
-        .where(eq(storefrontOrders.status, status as any))
-        .orderBy(desc(storefrontOrders.createdAt));
+  /** Sentence shown on the customer timeline when the admin leaves the note blank. */
+  private statusNote(status: string, courier: Record<string, string>): string {
+    const carrier = courier.provider?.trim();
+    switch (status) {
+      case 'processing':
+        return 'Order confirmed and being prepared';
+      case 'shipped':
+        return carrier ? `Handed to ${carrier} for delivery` : 'Dispatched for delivery';
+      case 'delivered':
+        return carrier
+          ? `Delivered by ${carrier} — courier service completed`
+          : 'Delivered — courier service completed';
+      case 'cancelled':
+        return 'Order cancelled';
+      default:
+        return 'Order placed';
     }
-    return this.db.select().from(storefrontOrders).orderBy(desc(storefrontOrders.createdAt));
+  }
+
+  async listAll(status?: string) {
+    const rows = status
+      ? await this.db
+          .select()
+          .from(storefrontOrders)
+          .where(eq(storefrontOrders.status, status as any))
+          .orderBy(desc(storefrontOrders.createdAt))
+      : await this.db.select().from(storefrontOrders).orderBy(desc(storefrontOrders.createdAt));
+
+    if (rows.length === 0) return [];
+
+    // One extra query rather than one per order — the admin list shows unit
+    // counts and line items, and the client mapper already expects `items`.
+    const items = await this.db
+      .select()
+      .from(storefrontOrderItems)
+      .where(inArray(storefrontOrderItems.orderId, rows.map((r) => r.id)));
+
+    const byOrder = new Map<string, typeof items>();
+    for (const item of items) {
+      const list = byOrder.get(item.orderId) ?? [];
+      list.push(item);
+      byOrder.set(item.orderId, list);
+    }
+
+    return rows.map((row) => ({ ...row, items: byOrder.get(row.id) ?? [] }));
   }
 
   /** Early stock check before checkout — the authoritative check with row

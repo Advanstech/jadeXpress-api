@@ -230,11 +230,14 @@ export class SalesService {
       }
 
       const slip = dto.terminal;
+      // A captured intent is always gateway-verified. Otherwise the till says
+      // how the money was taken — on the physical Stanbic device ('terminal',
+      // with the device id) or as a typed reference ('manual'). That keeps
+      // "MoMo" and "MoMo on the POS device" distinct in the payments ledger.
       const paymentSource: 'gateway' | 'terminal' | 'manual' = gatewayIntent
         ? 'gateway'
-        : slip
-          ? 'terminal'
-          : 'manual';
+        : (dto.tenderSource ?? (slip ? 'terminal' : 'manual'));
+      const deviceId = slip?.terminalId ?? dto.deviceId;
       const manualReference = dto.momoReference ?? dto.cardReference ?? slip?.reference;
 
       if (isSplit) {
@@ -248,8 +251,14 @@ export class SalesService {
               amountPesewas: t.amountPesewas,
               reference: electronic && gatewayIntent ? gatewayIntent.gatewayOrderRef : t.reference,
               status: 'paid' as const,
-              source: electronic && gatewayIntent ? ('gateway' as const) : ('manual' as const),
-              terminalId: electronic ? slip?.terminalId : undefined,
+              // Cash never leaves the drawer, so it is manual by definition; an
+              // electronic line keeps its own provenance.
+              source: electronic
+                ? gatewayIntent
+                  ? ('gateway' as const)
+                  : (t.source ?? dto.tenderSource ?? ('manual' as const))
+                : ('manual' as const),
+              terminalId: electronic ? deviceId : undefined,
               cardLast4: electronic ? slip?.last4 : undefined,
               approvalCode: electronic ? slip?.approvalCode : undefined,
               slipUrl: electronic ? slip?.slipUrl : undefined,
@@ -265,7 +274,7 @@ export class SalesService {
           reference: gatewayIntent?.gatewayOrderRef ?? manualReference,
           status: 'paid',
           source: paymentSource,
-          terminalId: slip?.terminalId,
+          terminalId: deviceId,
           cardLast4: slip?.last4,
           approvalCode: slip?.approvalCode,
           slipUrl: slip?.slipUrl,
@@ -514,7 +523,27 @@ export class SalesService {
       .leftJoin(products, eq(saleItems.productId, products.id))
       .where(eq(saleItems.saleId, id));
 
-    return { ...sale, items };
+    // Tender rows: the method plus how it was proven (bank page vs the
+    // physical Stanbic device), so a receipt can say "MoMo — POS device" and
+    // reconciliation can tell attested money from gateway money.
+    const tenderRows = await this.db
+      .select({
+        id: payments.id,
+        method: payments.method,
+        amountPesewas: payments.amountPesewas,
+        reference: payments.reference,
+        status: payments.status,
+        source: payments.source,
+        terminalId: payments.terminalId,
+        cardLast4: payments.cardLast4,
+        approvalCode: payments.approvalCode,
+        slipUrl: payments.slipUrl,
+        processedAt: payments.processedAt,
+      })
+      .from(payments)
+      .where(eq(payments.saleId, id));
+
+    return { ...sale, items, payments: tenderRows };
   }
 
   // ── List Sales ────────────────────────────────────────────────────────────

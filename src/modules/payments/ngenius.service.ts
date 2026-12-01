@@ -80,6 +80,33 @@ export class NgeniusService implements PaymentGateway, OnModuleInit {
   }
 
   /**
+   * Host suffixes a hosted-page link may live on. The POS refuses to open a
+   * pay link from anywhere else, so a misconfigured intent can never send a
+   * customer to a site that is not the bank's.
+   *
+   * Derived from NGENIUS_BASE_URL, whose paypage is a sibling host
+   * (api-gateway.sandbox.stanbicbank.com.gh → sandbox.stanbicbank.com.gh), and
+   * widened by NGENIUS_PAY_HOSTS for pairs the derivation cannot see.
+   */
+  allowedPayHosts(): string[] {
+    const hosts = new Set<string>();
+    const override = this.config.get<string>('payments.ngenius.payHosts');
+    for (const entry of (override ?? '').split(',')) {
+      const host = entry.trim().toLowerCase().replace(/^\./, '');
+      if (host) hosts.add(host);
+    }
+    try {
+      const host = new URL(this.cfg.baseUrl).hostname.toLowerCase();
+      hosts.add(host);
+      const cut = host.indexOf('.');
+      if (cut > 0) hosts.add(host.slice(cut + 1));
+    } catch {
+      // Malformed base URL — the explicit override list is all we can trust.
+    }
+    return [...hosts];
+  }
+
+  /**
    * The Stanbic outlet we are contracted for exposes the hosted payment page
    * only. Wallet selection (MTN / Telecel / AT) happens ON that page and the
    * network issues the PIN prompt there — we cannot originate a prompt from
@@ -344,7 +371,11 @@ export class NgeniusService implements PaymentGateway, OnModuleInit {
       ['walletPayments', 'mobileMoneyPayments', 'payments', 'splitPaymentCards']
         .map((key) => json?.[key]?.[0])
         .find((candidate) => candidate && typeof candidate === 'object');
-    const rawState: string = entry?.state ?? json?.status ?? 'UNKNOWN';
+    // A card entry on the reporting API carries no `state` at all — the only
+    // proof of a collection is the order's event log, so read the verdict from
+    // there instead of trusting the bare order status.
+    const settled = this.settledState(json, Boolean(entry));
+    const rawState: string = settled ?? entry?.state ?? json?.status ?? 'UNKNOWN';
     const normalised = this.normalise(rawState, json?.status);
 
     return {
@@ -355,8 +386,33 @@ export class NgeniusService implements PaymentGateway, OnModuleInit {
       paymentMethod: entry?.paymentMethod ?? entry?.paymentType ?? entry?.network,
       cardScheme: entry?.cardScheme,
       maskedPan: entry?.maskedPanNumber ?? entry?.maskedCardNumber ?? entry?.maskedAccount,
-      failureReason: normalised === 'failed' ? entry?.state ?? json?.status : undefined,
+      failureReason: normalised === 'failed' ? rawState : undefined,
     } satisfies GatewayPaymentStatus;
+  }
+
+  /**
+   * Reporting API verdict for a hosted-page order. A successful `CAPTURE`
+   * event is a settlement even though the top-level `status` only ever says
+   * OPEN/CLOSE, and a CLOSE we did not cancel ourselves (`cancelled: true`,
+   * `paymentCards: []` — what the sweeper leaves behind when a pay link
+   * expires) is also a settlement. Anything else stays undecided so the caller
+   * keeps the plain state.
+   */
+  private settledState(order: any, hasPaymentEntry: boolean): string | null {
+    const events: any[] = Array.isArray(order?._embedded?.events) ? order._embedded.events : [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      const group = String(event?.eventGroupType ?? '').toUpperCase();
+      if (group !== 'CAPTURE' && String(event?.eventName ?? '').toUpperCase() !== 'CAPTURED') {
+        continue;
+      }
+      const status = String(event?.status ?? '').toUpperCase();
+      if (['SUCCESS', 'SUCCEEDED', 'COMPLETED'].includes(status)) return 'CAPTURED';
+      if (['FAILED', 'FAILURE', 'DECLINED', 'REJECTED'].includes(status)) return 'DECLINED';
+    }
+    const closed = String(order?.status ?? '').toUpperCase() === 'CLOSE';
+    if (closed && order?.cancelled !== true && hasPaymentEntry) return 'CAPTURED';
+    return null;
   }
 
   private normalise(

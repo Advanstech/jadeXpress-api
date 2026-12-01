@@ -122,6 +122,8 @@ export class EmailService {
     totalPesewas: number;
     paidPesewas?: number;
     paymentMethod?: string;
+    /** Absolute /track-order deep link (carries the order number + email). */
+    trackUrl?: string;
     shippingAddress: { recipientName?: string; city?: string; region?: string; country?: string; street?: string };
   }) {
     const format = (p: number) => `₵${(p / 100).toFixed(2)}`;
@@ -150,10 +152,63 @@ export class EmailService {
       <h2>Delivering to</h2>
       <p>${data.shippingAddress.recipientName ?? ''}<br/>${data.shippingAddress.street ?? ''}<br/>${data.shippingAddress.city ?? ''}, ${data.shippingAddress.region ?? ''}<br/>${data.shippingAddress.country ?? ''}</p>
       <p>Need to change the delivery details? Reply to this email with your order number.</p>
+      ${data.trackUrl ? `<p style="margin-top:24px"><a href="${data.trackUrl}" style="background:#14432f;color:#ffffff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block">Track your order</a></p><p style="color:#666;font-size:13px">Live status, courier and delivery updates: <a href="${data.trackUrl}">${data.trackUrl}</a></p>` : ''}
     `;
     return this.sendEmail({
       to: data.to,
       subject: `JadeXpress — payment received for order #${data.orderNumber}`,
+      html,
+    });
+  }
+
+  /**
+   * Sent when staff move the parcel on — 'shipped' (handed to a courier) or
+   * 'delivered' (courier service completed). The status change is already saved
+   * before this runs, so a mail failure never blocks the admin.
+   */
+  async sendDeliveryUpdate(data: {
+    to: string;
+    customerName?: string;
+    orderNumber: string;
+    status: string;
+    courier?: {
+      provider?: string;
+      service?: string;
+      trackingNumber?: string;
+      eta?: string;
+    } | null;
+    note?: string;
+    /** Absolute /track-order deep link (carries the order number + email). */
+    trackUrl?: string;
+  }) {
+    const delivered = data.status === 'delivered';
+    const headline = delivered ? 'Your order has been delivered' : 'Your order is on the way';
+    const courierLines = [
+      data.courier?.provider
+        ? `<p><strong>Courier:</strong> ${data.courier.provider}${data.courier.service ? ` · ${data.courier.service}` : ''}</p>`
+        : '',
+      data.courier?.trackingNumber
+        ? `<p><strong>Tracking / waybill:</strong> ${data.courier.trackingNumber}</p>`
+        : '',
+      data.courier?.eta && !delivered ? `<p><strong>Expected:</strong> ${data.courier.eta}</p>` : '',
+    ].join('');
+    const html = `
+      <h1>${headline}</h1>
+      <p>Hi ${data.customerName ?? 'Customer'},</p>
+      <p>${
+        delivered
+          ? `Order <strong>#${data.orderNumber}</strong> is complete and has been handed over. Thank you for shopping with JadeXpress.`
+          : `Order <strong>#${data.orderNumber}</strong> has left our store and is on its way to you.`
+      }</p>
+      ${data.note ? `<blockquote style="border-left:3px solid #e8c46a;margin:16px 0;padding:8px 16px;color:#444">${data.note}</blockquote>` : ''}
+      ${courierLines}
+      ${data.trackUrl ? `<p style="margin-top:24px"><a href="${data.trackUrl}" style="background:#14432f;color:#ffffff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block">Track your order</a></p><p style="color:#666;font-size:13px">Live status: <a href="${data.trackUrl}">${data.trackUrl}</a></p>` : ''}
+    `;
+    return this.sendEmail({
+      to: data.to,
+      subject: delivered
+        ? `JadeXpress — order #${data.orderNumber} delivered`
+        : `JadeXpress — order #${data.orderNumber} is on the way`,
       html,
     });
   }

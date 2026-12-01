@@ -7,7 +7,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { randomBytes } from 'crypto';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { paymentIntents } from '../../database/schema';
@@ -231,6 +231,44 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       .where(eq(paymentIntents.gatewayOrderRef, gatewayOrderRef))
       .limit(1);
     return intent ?? null;
+  }
+
+  // ── Recovery ──────────────────────────────────────────────────────────────
+  /**
+   * Captured money with no sale attached: the customer paid but the till lost
+   * the connection before `POST /sales` landed, the browser died, or the
+   * dialog was abandoned a moment too late. The collection is real, so the
+   * till must be able to finish that sale instead of charging the customer
+   * twice. `consumeForSale` still guards the binding, so two tills racing for
+   * the same intent cannot both succeed.
+   */
+  async findRecoverable(args: {
+    storeId: string;
+    amountPesewas?: number;
+    channel?: PaymentChannel;
+    lookbackHours?: number;
+    limit?: number;
+  }): Promise<PaymentIntentRow[]> {
+    const since = new Date(Date.now() - (args.lookbackHours ?? 24) * 60 * 60 * 1000);
+    const conditions = [
+      eq(paymentIntents.storeId, args.storeId),
+      eq(paymentIntents.status, 'captured'),
+      isNull(paymentIntents.saleId),
+      gte(paymentIntents.capturedAt, since),
+    ];
+    // Exact amount only: a larger capture belongs to a different bill (or a
+    // different customer) and binding it here would misstate the sale.
+    if (args.amountPesewas != null) {
+      conditions.push(eq(paymentIntents.amountPesewas, args.amountPesewas));
+    }
+    if (args.channel) conditions.push(eq(paymentIntents.channel, args.channel));
+
+    return this.db
+      .select()
+      .from(paymentIntents)
+      .where(and(...conditions))
+      .orderBy(desc(paymentIntents.capturedAt))
+      .limit(Math.min(Math.max(args.limit ?? 5, 1), 20));
   }
 
   // ── Consume (sale completion gate) ────────────────────────────────────────
