@@ -12,10 +12,15 @@ export const CreateSupplierSchema = z.object({
   taxId: z.string().max(100).optional(),
   paymentTermsDays: z.number().int().min(0).default(30),
   creditLimitPesewas: z.number().int().min(0).default(0),
+  catalogueUrl: z.string().max(2000).optional(),
   notes: z.string().optional(),
 });
 
-export const UpdateSupplierSchema = CreateSupplierSchema.partial();
+export const UpdateSupplierSchema = CreateSupplierSchema.partial().extend({
+  // `DELETE /suppliers/:id` only deactivates, so an explicit flag is the way
+  // back for a supplier that was deactivated by mistake.
+  isActive: z.boolean().optional(),
+});
 
 export const PurchaseOrderItemSchema = z.object({
   productId: z.string().uuid(),
