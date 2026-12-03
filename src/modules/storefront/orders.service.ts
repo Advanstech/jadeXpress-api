@@ -406,6 +406,10 @@ export class OrdersService implements OnModuleInit {
       // and a capture after it is still picked up by the intent sync.
       ttlMinutes: 60,
       redirectUrl: `${appUrl}/checkout/success/${order.orderNumber}?gw=ngenius`,
+      // Abandoning the pay page must not look like a successful order: send the
+      // shopper back to checkout with the order number and a cancelled flag so
+      // the page can say so out loud instead of showing a blank cart.
+      cancelUrl: `${appUrl}/checkout?payment=cancelled&order=${order.orderNumber}`,
       // Shown on the bank's page and used as the billing/shipping block that
       // wallet methods require before the gateway will offer them.
       merchantOrderReference: order.orderNumber,

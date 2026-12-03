@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Ip, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { StorefrontAuthService } from './storefront-auth.service';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
@@ -8,6 +8,8 @@ import { CustomerAuthGuard } from './guards/customer-token.guard';
 import {
   RegisterSchema, RegisterDto,
   LoginSchema, LoginDto,
+  PinLoginSchema, PinLoginDto,
+  SetPinSchema, SetPinDto,
   RefreshTokenSchema, RefreshTokenDto,
   UpdateProfileSchema, UpdateProfileDto,
   ChangePasswordSchema, ChangePasswordDto,
@@ -29,9 +31,27 @@ export class StorefrontAuthController {
   @Public()
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Customer email + password login' })
-  login(@Body(new ZodValidationPipe(LoginSchema)) dto: LoginDto) {
-    return this.authService.login(dto);
+  @ApiOperation({
+    summary: 'Email + password sign-in — staff credentials issue staff tokens, customers issue customer tokens',
+  })
+  login(
+    @Body(new ZodValidationPipe(LoginSchema)) dto: LoginDto,
+    @Ip() ip: string,
+    @Headers('user-agent') userAgent?: string,
+  ) {
+    return this.authService.login(dto, { ip, userAgent });
+  }
+
+  @Public()
+  @Post('pin-login')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Email + PIN sign-in for staff and customers' })
+  pinLogin(
+    @Body(new ZodValidationPipe(PinLoginSchema)) dto: PinLoginDto,
+    @Ip() ip: string,
+    @Headers('user-agent') userAgent?: string,
+  ) {
+    return this.authService.pinLogin(dto, { ip, userAgent });
   }
 
   @Public()
@@ -54,9 +74,9 @@ export class StorefrontAuthController {
   @UseGuards(CustomerAuthGuard)
   @Get('me')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Get the current customer profile' })
+  @ApiOperation({ summary: 'Get the current customer (or signed-in staff) profile' })
   me(@CurrentUser() user: JwtPayload) {
-    return this.authService.getProfile(user.sub);
+    return this.authService.getProfile(user.sub, user.type);
   }
 
   @Public()
@@ -68,7 +88,19 @@ export class StorefrontAuthController {
     @CurrentUser() user: JwtPayload,
     @Body(new ZodValidationPipe(UpdateProfileSchema)) dto: UpdateProfileDto,
   ) {
-    return this.authService.updateProfile(user.sub, dto);
+    return this.authService.updateProfile(user.sub, dto, user.type);
+  }
+
+  @Public()
+  @UseGuards(CustomerAuthGuard)
+  @Put('me/pin')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create or change the signed-in customer’s sign-in PIN (password required)' })
+  setPin(
+    @CurrentUser() user: JwtPayload,
+    @Body(new ZodValidationPipe(SetPinSchema)) dto: SetPinDto,
+  ) {
+    return this.authService.setPin(user.sub, dto);
   }
 
   @Public()

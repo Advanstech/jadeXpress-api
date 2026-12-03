@@ -80,6 +80,10 @@ export class PaymentsController {
     @Body(new ZodValidationPipe(CreateIntentSchema)) dto: CreateIntentDto,
     @CurrentUser() user: JwtPayload,
   ) {
+    // A till collection returns to the POS, not the storefront checkout — the
+    // sale is being rung up at the counter, so the payer's phone must land on a
+    // page that says "hand the phone back". Both URLs come from configuration.
+    const posUrl = this.config.get<string>('pos.appUrl') ?? 'https://pos.jadexpressgh.com';
     const intent = await this.intents.create({
       channel: dto.channel,
       amountPesewas: dto.amountPesewas,
@@ -92,6 +96,8 @@ export class PaymentsController {
       description: dto.label,
       merchantOrderReference: dto.label,
       customer: { email: dto.email, phone: dto.phone },
+      redirectUrl: `${posUrl}/pay/complete`,
+      cancelUrl: `${posUrl}/pay/complete?status=cancelled`,
     });
 
     return this.present(intent);
@@ -181,7 +187,9 @@ export class PaymentsController {
   }
 
   // ── N-Genius (Network International) ─────────────────────────────────────
-  @Public()
+  // Staff-only. These are the low-level escape hatches (a one-off payment link
+  // from the admin console); the checkout path is `POST /payments/intents`,
+  // which owns the intent record the sale is gated on.
   @Post('ngenius/initialize')
   async initializeNgenius(
     @Body(new ZodValidationPipe(InitializeNgeniusSchema)) dto: InitializeNgeniusDto,
@@ -189,7 +197,6 @@ export class PaymentsController {
     return this.ngeniusService.initializePayment(dto);
   }
 
-  @Public()
   @Get('ngenius/status')
   async ngeniusStatus(@Query('order') order: string) {
     return this.ngeniusService.getOrderStatus(order);

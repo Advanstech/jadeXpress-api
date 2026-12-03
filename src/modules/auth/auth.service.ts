@@ -701,6 +701,10 @@ export class AuthService {
       role: staff.role,
       storeId: staff.storeId,
       sid: familyId,
+      // Staff tokens are labelled so the storefront's CustomerAuthGuard can
+      // tell them from customer tokens (it rejects unlabelled ones), while
+      // JwtStrategy keeps rejecting `customer` tokens at the POS boundary.
+      type: 'staff',
     };
 
     const accessToken = this.jwtService.sign(payload);

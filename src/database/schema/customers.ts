@@ -30,6 +30,12 @@ export const customers = pgTable(
     email: varchar('email', { length: 255 }).unique(),
     // Online storefront authentication (nullable — walk-in POS customers have no login)
     passwordHash: varchar('password_hash', { length: 255 }),
+    // Optional PIN sign-in for the storefront (4 or 6 digits), set from the
+    // account profile. Mirrors staff_profile.pin_* so both sides lock out alike.
+    pinHash: varchar('pin_hash', { length: 255 }),
+    pinLength: integer('pin_length'),
+    failedPinAttempts: integer('failed_pin_attempts').notNull().default(0),
+    pinLockedUntil: timestamp('pin_locked_until', { withTimezone: true }),
     emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true }),
     avatarUrl: text('avatar_url'),
     dateOfBirth: date('date_of_birth'),

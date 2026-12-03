@@ -13,6 +13,22 @@ export const LoginSchema = z.object({
   password: z.string().min(1),
 });
 
+/** 4 or 6 digits, matching the storefront's PIN keypad. */
+const PinSchema = z
+  .string()
+  .regex(/^(\d{4}|\d{6})$/, 'PIN must be 4 or 6 digits');
+
+export const PinLoginSchema = z.object({
+  email: z.string().email(),
+  pin: PinSchema,
+});
+
+export const SetPinSchema = z.object({
+  pin: PinSchema,
+  // A live session alone must not be enough to install a sign-in shortcut.
+  currentPassword: z.string().min(1, 'Enter your account password'),
+});
+
 export const RefreshTokenSchema = z.object({
   refreshToken: z.string().min(1),
 });
@@ -31,6 +47,8 @@ export const ChangePasswordSchema = z.object({
 
 export type RegisterDto = z.infer<typeof RegisterSchema>;
 export type LoginDto = z.infer<typeof LoginSchema>;
+export type PinLoginDto = z.infer<typeof PinLoginSchema>;
+export type SetPinDto = z.infer<typeof SetPinSchema>;
 export type RefreshTokenDto = z.infer<typeof RefreshTokenSchema>;
 export type UpdateProfileDto = z.infer<typeof UpdateProfileSchema>;
 export type ChangePasswordDto = z.infer<typeof ChangePasswordSchema>;

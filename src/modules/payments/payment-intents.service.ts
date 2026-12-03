@@ -29,6 +29,8 @@ export interface CreateIntentInput {
   email?: string;
   description?: string;
   redirectUrl?: string;
+  /** Where the pay page sends the payer when they abandon it. Falls back to redirectUrl. */
+  cancelUrl?: string;
   /** Payer name/address — pre-fills the hosted page and enables wallet/APM eligibility. */
   customer?: CreateGatewayOrderInput['customer'];
   /** Human-readable reference (invoice/order number) for portal reconciliation. */
@@ -88,6 +90,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       amountPesewas: input.amountPesewas,
       channel: input.channel,
       redirectUrl: input.redirectUrl,
+      cancelUrl: input.cancelUrl,
       email: input.email,
       payerPhone: input.payerPhone,
       payerNetwork: input.payerNetwork,

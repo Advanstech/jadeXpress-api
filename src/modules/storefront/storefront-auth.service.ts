@@ -3,22 +3,28 @@ import {
   Inject,
   UnauthorizedException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, sql } from 'drizzle-orm';
 import * as bcrypt from 'bcrypt';
 import { createHash, randomUUID } from 'crypto';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { customers, customerRefreshTokens, staffProfile } from '../../database/schema';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { AuthService } from '../auth/auth.service';
 import type {
   RegisterDto,
   LoginDto,
+  PinLoginDto,
+  SetPinDto,
   UpdateProfileDto,
   ChangePasswordDto,
 } from './dto/storefront-auth.dto';
+
+type AuthMeta = { ip?: string; userAgent?: string };
 
 @Injectable()
 export class StorefrontAuthService {
@@ -26,6 +32,7 @@ export class StorefrontAuthService {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly jwtService: JwtService,
     private readonly config: ConfigService,
+    private readonly staffAuth: AuthService,
   ) {}
 
   async register(dto: RegisterDto) {
@@ -40,7 +47,9 @@ export class StorefrontAuthService {
       this.db
         .select({ id: staffProfile.id })
         .from(staffProfile)
-        .where(and(eq(staffProfile.email, email), eq(staffProfile.isActive, true)))
+        // Case-insensitive like activeStaffFor: a staff address with capitals must
+        // not slip through and create a customer row that login would then shadow.
+        .where(and(sql`lower(${staffProfile.email}) = lower(${email})`, eq(staffProfile.isActive, true)))
         .limit(1),
     ]);
 
@@ -64,11 +73,27 @@ export class StorefrontAuthService {
     return this.issueTokens(customer);
   }
 
-  async login(dto: LoginDto) {
+  /**
+   * The storefront's single password sign-in: staff first, customers second.
+   *
+   * A staff email always resolves to the staff account and never falls through
+   * to a customer row with the same address — otherwise a staff member had two
+   * passwords to keep in step and the customer copy silently won. Staff tokens
+   * carry `type: 'staff'`, so the same session opens /admin here and the POS.
+   */
+  async login(dto: LoginDto, meta?: AuthMeta) {
+    const email = dto.email.toLowerCase();
+
+    const staff = await this.activeStaffFor(email);
+    if (staff) {
+      // Delegate with the address as stored, so a capitalised row still matches.
+      return this.staffAuth.login({ email: staff.email ?? email, password: dto.password }, meta);
+    }
+
     const [customer] = await this.db
       .select()
       .from(customers)
-      .where(eq(customers.email, dto.email.toLowerCase()))
+      .where(eq(customers.email, email))
       .limit(1);
 
     if (!customer || !customer.passwordHash) {
@@ -80,6 +105,148 @@ export class StorefrontAuthService {
     if (!customer.isActive) throw new UnauthorizedException('Account is deactivated');
 
     return this.issueTokens(customer);
+  }
+
+  /**
+   * PIN sign-in, resolved the same way: a staff email is verified against
+   * staff_profile (and its lockout), a customer email against customer.pin_hash.
+   * Customers set their PIN from the account profile.
+   */
+  async pinLogin(dto: PinLoginDto, meta?: AuthMeta) {
+    const email = dto.email.toLowerCase();
+
+    const staff = await this.activeStaffFor(email);
+    if (staff) {
+      return this.staffAuth.pinLogin({ email: staff.email ?? email, pin: dto.pin }, meta);
+    }
+
+    const [customer] = await this.db
+      .select()
+      .from(customers)
+      .where(eq(customers.email, email))
+      .limit(1);
+
+    if (!customer || !customer.isActive) {
+      throw new UnauthorizedException('Invalid PIN');
+    }
+    if (!customer.pinHash) {
+      throw new UnauthorizedException(
+        'PIN sign-in is not set up for this account. Use your password, or set a PIN from your profile.',
+      );
+    }
+
+    const now = new Date();
+    if (customer.pinLockedUntil && new Date(customer.pinLockedUntil) > now) {
+      const minutesLeft = Math.max(
+        1,
+        Math.ceil((new Date(customer.pinLockedUntil).getTime() - now.getTime()) / 60000),
+      );
+      throw new UnauthorizedException(
+        `Too many failed PIN attempts. Try again in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'}.`,
+      );
+    }
+    if (customer.pinLockedUntil) {
+      // A lapsed lock starts a clean slate — otherwise one typo after the
+      // window would immediately re-lock the account for another 15 minutes.
+      await this.resetPinLock(customer.id);
+      customer.failedPinAttempts = 0;
+      customer.pinLockedUntil = null;
+    }
+
+    const valid = await bcrypt.compare(dto.pin.trim(), customer.pinHash);
+    if (!valid) {
+      await this.recordPinFailure(customer.id, customer.failedPinAttempts ?? 0);
+      throw new UnauthorizedException('Invalid PIN');
+    }
+
+    if ((customer.failedPinAttempts ?? 0) > 0 || customer.pinLockedUntil) {
+      await this.resetPinLock(customer.id);
+    }
+
+    // Same trick as the POS: remember the digit count so the keypad can
+    // auto-submit at 4 or 6 on the next visit.
+    const pinLength = dto.pin.trim().length;
+    if (customer.pinLength !== pinLength) {
+      await this.db
+        .update(customers)
+        .set({ pinLength, updatedAt: new Date() })
+        .where(eq(customers.id, customer.id));
+    }
+
+    return this.issueTokens(customer);
+  }
+
+  /**
+   * Create or replace the signed-in customer's PIN. The account password is
+   * required so possession of an open session cannot install a shortcut.
+   */
+  async setPin(customerId: string, dto: SetPinDto) {
+    const [customer] = await this.db
+      .select()
+      .from(customers)
+      .where(eq(customers.id, customerId))
+      .limit(1);
+
+    if (!customer) {
+      throw new NotFoundException(
+        'No customer account for this session. Staff PINs are managed in the POS app.',
+      );
+    }
+    if (!customer.passwordHash) {
+      throw new UnauthorizedException('This account has no password to confirm.');
+    }
+
+    const valid = await bcrypt.compare(dto.currentPassword, customer.passwordHash);
+    if (!valid) throw new UnauthorizedException('Password is incorrect');
+
+    const pinHash = await bcrypt.hash(dto.pin, 12);
+    await this.db
+      .update(customers)
+      .set({
+        pinHash,
+        pinLength: dto.pin.length,
+        failedPinAttempts: 0,
+        pinLockedUntil: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(customers.id, customerId));
+
+    return { hasPin: true, pinLength: dto.pin.length };
+  }
+
+  private async activeStaffFor(email: string) {
+    const [staff] = await this.db
+      .select({ id: staffProfile.id, email: staffProfile.email })
+      .from(staffProfile)
+      // Match the way staff lookup already works (lower on both sides): an
+      // address stored with capitals must not fall through to the customer row.
+      .where(and(sql`lower(${staffProfile.email}) = lower(${email})`, eq(staffProfile.isActive, true)))
+      .limit(1);
+    return staff ?? null;
+  }
+
+  private async recordPinFailure(customerId: string, currentAttempts: number) {
+    const maxAttempts = this.config.get<number>('security.pinMaxAttempts', 5);
+    const lockoutMinutes = this.config.get<number>('security.pinLockoutMinutes', 15);
+    const newAttempts = currentAttempts + 1;
+    const lockUntil =
+      newAttempts >= maxAttempts ? new Date(Date.now() + lockoutMinutes * 60 * 1000) : undefined;
+
+    await this.db
+      .update(customers)
+      .set({
+        failedPinAttempts: newAttempts,
+        pinLockedUntil: lockUntil,
+        updatedAt: new Date(),
+      })
+      .where(eq(customers.id, customerId));
+  }
+
+  private async resetPinLock(customerId: string) {
+    await this.db
+      .update(customers)
+      .set({ failedPinAttempts: 0, pinLockedUntil: null, updatedAt: new Date() })
+      .where(eq(customers.id, customerId));
   }
 
   async refresh(token: string) {
@@ -137,18 +304,49 @@ export class StorefrontAuthService {
     return { success: true };
   }
 
-  async getProfile(customerId: string) {
+  /**
+   * `/me` serves both audiences: a staff session (a staff member signing in
+   * here to reach /admin) resolves the staff row, everything else the customer
+   * row. Staff profiles are read-only from the storefront.
+   */
+  async getProfile(userId: string, type?: JwtPayload['type']) {
+    if (type === 'staff') {
+      const [staff] = await this.db
+        .select({
+          id: staffProfile.id,
+          firstName: staffProfile.firstName,
+          lastName: staffProfile.lastName,
+          email: staffProfile.email,
+          phone: staffProfile.phone,
+          avatarUrl: staffProfile.avatarUrl,
+          role: staffProfile.role,
+          storeId: staffProfile.storeId,
+          pinHash: staffProfile.pinHash,
+        })
+        .from(staffProfile)
+        .where(eq(staffProfile.id, userId))
+        .limit(1);
+      if (!staff) throw new NotFoundException('Staff not found');
+      const { pinHash, ...rest } = staff;
+      return { ...rest, hasPin: !!pinHash, accountType: 'staff' };
+    }
+
     const [customer] = await this.db
       .select()
       .from(customers)
-      .where(eq(customers.id, customerId))
+      .where(eq(customers.id, userId))
       .limit(1);
     if (!customer) throw new NotFoundException('Customer not found');
     const { role } = await this.getEffectiveRoleAndStore(customer.email);
     return this.toPublicProfile(customer, role);
   }
 
-  async updateProfile(customerId: string, dto: UpdateProfileDto) {
+  async updateProfile(customerId: string, dto: UpdateProfileDto, type?: JwtPayload['type']) {
+    if (type === 'staff') {
+      throw new ForbiddenException(
+        'Staff profiles are managed in the POS app.',
+      );
+    }
     const [customer] = await this.db
       .update(customers)
       .set({ ...dto, updatedAt: new Date() })
@@ -195,17 +393,26 @@ export class StorefrontAuthService {
   }
 
   private toPublicProfile(customer: typeof customers.$inferSelect, role = 'customer') {
-    const { passwordHash: _passwordHash, ...rest } = customer;
+    const {
+      passwordHash: _passwordHash,
+      pinHash: _pinHash,
+      pinLength: _pinLength,
+      failedPinAttempts: _failedPinAttempts,
+      pinLockedUntil: _pinLockedUntil,
+      ...rest
+    } = customer;
     return {
       ...rest,
+      hasPin: !!customer.pinHash,
+      accountType: 'customer',
       role,
     };
   }
 
   private async issueTokens(customer: typeof customers.$inferSelect) {
-    // Storefront sessions are ALWAYS customer tokens. A customer account that
-    // happens to share an email with a staff member must not inherit staff
-    // privileges — staff must authenticate through the staff/PIN login.
+    // Reached only for emails with no active staff row — StorefrontAuthService
+    // hands staff credentials to AuthService, so a storefront-issued session is
+    // always a customer token (type: 'customer') carrying no staff role.
     const { role } = await this.getEffectiveRoleAndStore(customer.email);
 
     const payload: JwtPayload = {

@@ -431,14 +431,18 @@ export class NgeniusService implements PaymentGateway, OnModuleInit {
     return 'pending';
   }
 
-  /** Legacy helper — kept for the public /payments/ngenius/initialize endpoint. */
+  /**
+   * Legacy helper — kept for the staff-only `/payments/ngenius/initialize`
+   * endpoint. The caller's `redirectUrl` is deliberately ignored: a return URL
+   * is configuration, never input, so a pay link can only ever send the payer
+   * back to our own domains.
+   */
   async initializePayment(dto: InitializeNgeniusDto) {
     const result = await this.createOrder({
       reference: dto.reference,
       amountPesewas: dto.amount,
       currency: dto.currency ?? 'GHS',
       channel: 'card',
-      redirectUrl: dto.redirectUrl,
       email: dto.email,
       description: dto.description,
       metadata: dto.metadata,
@@ -473,11 +477,17 @@ export class NgeniusService implements PaymentGateway, OnModuleInit {
   /**
    * Extract the order reference from a webhook payload. Callers must still
    * verify the order server-side via getStatus — never trust the body alone.
+   *
+   * N-Genius nests the order under `order` (`order.reference`); the envelope
+   * itself only carries `eventId`, `eventName` and `outletId`. Reading the
+   * top-level `reference` alone silently ignored every real delivery.
    */
   extractWebhookReference(payload: any): string | null {
     return (
+      payload?.order?.reference ??
       payload?.orderReference ??
       payload?.reference ??
+      payload?.order?._links?.self?.href?.split('/').pop() ??
       payload?._links?.self?.href?.split('/').pop() ??
       payload?.event?._links?.order?.href?.split('/').pop() ??
       null

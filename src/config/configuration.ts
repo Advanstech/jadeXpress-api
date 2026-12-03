@@ -42,6 +42,11 @@ export default () => ({
     // Public base URL of the ecommerce frontend — used for payment redirect/cancel URLs.
     appUrl: process.env.STOREFRONT_APP_URL ?? 'http://localhost:3000',
   },
+  pos: {
+    // Public base URL of the staff POS web app — where a till collection sends
+    // the payer's phone when the hosted pay page hands back (/pay/complete).
+    appUrl: process.env.POS_APP_URL ?? 'https://pos.jadexpressgh.com',
+  },
   payments: {
     paystackSecretKey: process.env.PAYSTACK_SECRET_KEY,
     paystackPublicKey: process.env.PAYSTACK_PUBLIC_KEY,
