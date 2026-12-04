@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { eq, and, isNull, sql } from 'drizzle-orm';
+import { eq, and, gt, isNull, sql } from 'drizzle-orm';
 import * as bcrypt from 'bcrypt';
 import { createHash, randomUUID } from 'crypto';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
@@ -25,6 +25,13 @@ import type {
 } from './dto/storefront-auth.dto';
 
 type AuthMeta = { ip?: string; userAgent?: string };
+
+/**
+ * How long a just-rotated token may be presented again without being read as
+ * theft. Same contract as staff refresh: a retry, a crash mid-rotation or a
+ * second tab racing the first must not cost the customer every session.
+ */
+const REFRESH_GRACE_MS = 60_000;
 
 @Injectable()
 export class StorefrontAuthService {
@@ -259,8 +266,37 @@ export class StorefrontAuthService {
 
     if (!stored) throw new UnauthorizedException('Invalid or expired refresh token');
 
-    // Reuse of an already-rotated token — likely theft; revoke ALL sessions
     if (stored.revokedAt) {
+      const age = Date.now() - new Date(stored.revokedAt).getTime();
+      if (age <= REFRESH_GRACE_MS) {
+        // A duplicate inside the grace window is only tolerated while the
+        // session is still alive — an explicit sign-out revokes every row and
+        // must not be undone by a token presented a second later.
+        const [live] = await this.db
+          .select({ id: customerRefreshTokens.id })
+          .from(customerRefreshTokens)
+          .where(
+            and(
+              eq(customerRefreshTokens.customerId, stored.customerId),
+              isNull(customerRefreshTokens.revokedAt),
+              gt(customerRefreshTokens.expiresAt, new Date()),
+            ),
+          )
+          .limit(1);
+        if (live) {
+          const [customer] = await this.db
+            .select()
+            .from(customers)
+            .where(eq(customers.id, stored.customerId))
+            .limit(1);
+          if (customer?.isActive) {
+            // Hand out the next token and leave the session alone.
+            return this.issueTokens(customer);
+          }
+        }
+      }
+
+      // Genuine reuse of a retired token — likely theft; revoke ALL sessions.
       await this.db
         .update(customerRefreshTokens)
         .set({ revokedAt: new Date() })
