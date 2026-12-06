@@ -1,5 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { canViewAllStaffWork, isCrossBranchRole } from './branch-scope';
+import { canViewAllStaffWork, isCrossBranchRole, resolveReadStoreScope } from './branch-scope';
+
+describe('resolveReadStoreScope', () => {
+  const own = 'store-own';
+
+  it.each(['supervisor', 'cashier', 'pharmacist', 'stock_officer'])(
+    'pins %s to their own branch whatever ?storeId says',
+    (role) => {
+      const user = { role, storeId: own };
+      expect(resolveReadStoreScope(user, 'store-other')).toBe(own);
+      expect(resolveReadStoreScope(user, 'all')).toBe(own);
+      expect(resolveReadStoreScope(user, undefined)).toBe(own);
+    },
+  );
+
+  it('lets cross-branch roles name a branch or the whole network', () => {
+    const user = { role: 'owner', storeId: own };
+    expect(resolveReadStoreScope(user, 'store-other')).toBe('store-other');
+    expect(resolveReadStoreScope(user, 'all')).toBeNull();
+    expect(resolveReadStoreScope(user, 'current')).toBe(own);
+    expect(resolveReadStoreScope(user, undefined)).toBe(own);
+  });
+});
 
 describe('canViewAllStaffWork', () => {
   it.each([

@@ -3,6 +3,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ReportingService } from './reporting.service';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { resolveReadStoreScope } from '../../common/utils/branch-scope';
 
 @ApiTags('reporting')
 @ApiBearerAuth()
@@ -11,10 +12,9 @@ import { Roles } from '../../common/decorators/roles.decorator';
 export class ReportingController {
   constructor(private readonly reportingService: ReportingService) {}
 
+  // Supervisors may read reports, but only for their own branch.
   private resolveStoreId(u: JwtPayload, storeId?: string): string | null {
-    if (storeId === 'all') return null;
-    if (storeId && storeId !== 'current') return storeId;
-    return u.storeId || null;
+    return resolveReadStoreScope(u, storeId);
   }
 
   @Get('summary')

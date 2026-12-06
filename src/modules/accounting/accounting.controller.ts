@@ -5,6 +5,7 @@ import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { PaginationSchema } from '../../common/dto/pagination.dto';
+import { resolveReadStoreScope } from '../../common/utils/branch-scope';
 import { z } from 'zod';
 
 const LedgerQuerySchema = PaginationSchema.extend({
@@ -32,10 +33,10 @@ const ManualJournalSchema = z.object({
 export class AccountingController {
   constructor(private readonly accountingService: AccountingService) {}
 
+  // Manager/owner only today; routed through the shared rule so widening
+  // @Roles later cannot silently open other branches' books.
   private resolveStoreId(u: JwtPayload, storeId?: string): string | null {
-    if (storeId === 'all') return null;
-    if (storeId && storeId !== 'current') return storeId;
-    return u.storeId || null;
+    return resolveReadStoreScope(u, storeId);
   }
 
   @Get('pl')

@@ -11,7 +11,7 @@ import {
   UpdateExpenseSchema, UpdateExpenseDto,
 } from './dto/expenses.dto';
 import { z } from 'zod';
-import { isCrossBranchRole } from '../../common/utils/branch-scope';
+import { isCrossBranchRole, resolveReadStoreScope } from '../../common/utils/branch-scope';
 
 const ExpenseQuerySchema = PaginationSchema.extend({
   categoryId: z.string().uuid().optional(),
@@ -52,8 +52,7 @@ export class ExpensesController {
     @Query('to') to?: string,
     @Query('storeId') storeId?: string,
   ) {
-    const targetStoreId = storeId === 'all' ? null : (storeId && storeId !== 'current' ? storeId : user.storeId);
-    return this.expensesService.getSummaryByCategory(targetStoreId, from, to);
+    return this.expensesService.getSummaryByCategory(resolveReadStoreScope(user, storeId), from, to);
   }
 
   @Get()

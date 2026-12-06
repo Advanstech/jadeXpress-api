@@ -15,6 +15,26 @@ export function isCrossBranchRole(role?: string | null): boolean {
 }
 
 /**
+ * Resolves a `?storeId=` query parameter on a read endpoint.
+ *
+ * `StoreScopeGuard` only validates the `X-Store-Id` header, so a query
+ * parameter bypasses it unless every controller re-checks the role. Branch-
+ * locked roles (supervisor, pharmacist, cashier, …) always get their own
+ * branch, whatever they ask for; cross-branch roles may name one branch or
+ * `all` (returned as `null` = every branch).
+ */
+export function resolveReadStoreScope(
+  user: { role?: string | null; storeId?: string | null },
+  requested?: string | null,
+): string | null {
+  const own = user.storeId || null;
+  if (!isCrossBranchRole(user.role)) return own;
+  if (requested === 'all') return null;
+  if (requested && requested !== 'current') return requested;
+  return own;
+}
+
+/**
  * Roles that may see every staff member's work in the branch — the sales
  * ledger, refund requests and any other per-staff list. Everyone below this
  * line only ever reads the rows they created themselves.
