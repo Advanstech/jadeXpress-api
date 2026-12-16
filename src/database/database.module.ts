@@ -26,9 +26,17 @@ export type DrizzleDB = ReturnType<typeof drizzle<typeof schema>>;
           connectionTimeoutMillis: 30_000,
         });
         
-        // Prevent idle client errors from crashing the Node.js process
-        pool.on('error', (err: Error) => {
-          console.error('[DB Pool Error] Unexpected error on idle client', err);
+        // Prevent idle client errors from crashing the Node.js process.
+        // With @neondatabase/serverless these arrive as WebSocket ErrorEvents
+        // (type/defaultPrevented/timeStamp, no message) when Neon or the
+        // network drops an idle socket. The pool discards the dead client and
+        // opens a fresh connection on the next query, so this is recoverable.
+        pool.on('error', (err: Error & { error?: Error; code?: string }) => {
+          const detail =
+            err?.message || err?.error?.message || err?.code || 'WebSocket closed';
+          console.warn(
+            `[DB Pool] Idle client dropped (${detail}) — pool will reconnect on next query`,
+          );
         });
         
         return drizzle(pool, { schema });
