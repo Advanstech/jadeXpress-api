@@ -16,7 +16,7 @@ import { TransferService } from './transfer.service';
 import { CreateTransferDto, TransferApprovalDto, createTransferSchema, transferApprovalSchema } from './dto/transfer.dto';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 
-@ApiTags('Inventory Transfers')
+@ApiTags('inventory')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('inventory/transfers')

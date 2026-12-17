@@ -42,6 +42,7 @@ export class SuppliersController {
   }
 
   @Get()
+  @ApiOperation({ summary: 'List suppliers' })
   list(@Query(new ZodValidationPipe(PaginationSchema)) query: any) {
     return this.suppliersService.list(query);
   }
@@ -73,6 +74,7 @@ export class SuppliersController {
   }
 
   @Get('purchase-orders/:id')
+  @ApiOperation({ summary: 'Get purchase order detail (branch-scoped)' })
   getPO(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -189,18 +191,21 @@ export class SuppliersController {
   }
 
   @Get(':id')
+  @ApiOperation({ summary: 'Get supplier by id' })
   getById(@Param('id') id: string) {
     return this.suppliersService.getById(id);
   }
 
   @Post()
   @Roles('manager', 'owner')
+  @ApiOperation({ summary: 'Create supplier (manager/owner)' })
   create(@Body(new ZodValidationPipe(CreateSupplierSchema)) dto: CreateSupplierDto) {
     return this.suppliersService.create(dto);
   }
 
   @Put(':id')
   @Roles('manager', 'owner')
+  @ApiOperation({ summary: 'Update supplier (manager/owner)' })
   update(@Param('id') id: string, @Body(new ZodValidationPipe(UpdateSupplierSchema)) dto: UpdateSupplierDto) {
     return this.suppliersService.update(id, dto);
   }

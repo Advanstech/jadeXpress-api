@@ -73,6 +73,7 @@ export class ExpensesController {
   }
 
   @Get(':id')
+  @ApiOperation({ summary: 'Get one expense by id (branch-scoped)' })
   getById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.expensesService.getById(id, user.storeId, user);
   }
@@ -90,6 +91,7 @@ export class ExpensesController {
 
   @Put(':id')
   @Roles('manager', 'owner')
+  @ApiOperation({ summary: 'Update an expense (manager/owner)' })
   update(
     @Param('id') id: string,
     @Body(new ZodValidationPipe(UpdateExpenseSchema)) dto: UpdateExpenseDto,

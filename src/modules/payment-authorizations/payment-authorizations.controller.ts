@@ -23,7 +23,7 @@ import {
   DisbursePaymentAuthorizationDto,
 } from './dto/payment-authorizations.dto';
 
-@ApiTags('Payment Authorizations')
+@ApiTags('payment-authorizations')
 @ApiBearerAuth()
 @Controller('payment-authorizations')
 export class PaymentAuthorizationsController {

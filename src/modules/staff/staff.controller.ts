@@ -65,6 +65,7 @@ export class StaffController {
 
   @Get(':id')
   @Roles('manager', 'supervisor', 'owner')
+  @ApiOperation({ summary: 'Get one staff member (branch-scoped)' })
   getById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.staffService.getById(id, staffScope(user));
   }
@@ -95,6 +96,7 @@ export class StaffController {
 
   @Put(':id')
   @Roles('manager', 'owner')
+  @ApiOperation({ summary: 'Update a staff member (details, role, branch)' })
   async update(
     @Param('id') id: string,
     @Body(new ZodValidationPipe(UpdateStaffSchema)) dto: UpdateStaffDto,

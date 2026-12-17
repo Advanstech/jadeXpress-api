@@ -20,7 +20,7 @@ import {
   UpdateBranchDto,
 } from './dto/branches.dto';
 
-@ApiTags('Branch Management')
+@ApiTags('branches')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('branches')

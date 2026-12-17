@@ -22,7 +22,7 @@ import {
   UpdateContactMessageDto,
 } from './dto/contact.dto';
 
-@ApiTags('Storefront Contact & Inbox')
+@ApiTags('storefront')
 @Controller('storefront')
 export class ContactController {
   constructor(private readonly contactService: ContactService) {}

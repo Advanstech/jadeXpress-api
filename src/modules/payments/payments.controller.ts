@@ -11,7 +11,7 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import { z } from 'zod';
 import { Public } from '../../common/decorators/public.decorator';
@@ -50,18 +50,21 @@ export class PaymentsController {
   // ── Paystack (legacy storefront card rail) ────────────────────────────────
   @Public()
   @Post('paystack/initialize')
+  @ApiOperation({ summary: 'Initialize a legacy Paystack checkout (public)' })
   async initializePaystack(@Body() dto: InitializePaystackDto) {
     return this.paymentsService.initializePaystack(dto);
   }
 
   @Public()
   @Get('paystack/verify/:reference')
+  @ApiOperation({ summary: 'Verify a legacy Paystack payment reference (public)' })
   async verifyPaystack(@Param('reference') reference: string) {
     return this.paymentsService.verifyPaystack(reference);
   }
 
   @Public()
   @Get('paystack/key')
+  @ApiOperation({ summary: 'Paystack public key for legacy storefront checkout (public)' })
   getPaystackPublicKey() {
     return { publicKey: this.config.get('payments.paystackPublicKey') };
   }
@@ -111,6 +114,12 @@ export class PaymentsController {
    */
   @Get('gateway/capabilities')
   @ApiOperation({ summary: 'Payment methods the outlet is provisioned for' })
+  @ApiQuery({
+    name: 'probe',
+    required: false,
+    type: Boolean,
+    description: 'Ask the bank directly (creates and cancels a GHS 1.00 probe order)',
+  })
   async gatewayCapabilities(@Query('probe') probe?: string) {
     // `?probe=true` asks the bank directly (GHS 1.00 order, read methods, then
     // cancel it) instead of relying on the last payment that happened.
@@ -149,6 +158,8 @@ export class PaymentsController {
    */
   @Get('intents/recoverable')
   @ApiOperation({ summary: 'Captured intents with no sale attached (lost-connection recovery)' })
+  @ApiQuery({ name: 'amountPesewas', required: false, type: Number })
+  @ApiQuery({ name: 'channel', required: false, enum: ['card', 'momo'] })
   async recoverableIntents(
     @CurrentUser() user: JwtPayload,
     @Query('amountPesewas') amountPesewas?: string,
@@ -167,6 +178,12 @@ export class PaymentsController {
   /** Poll target for the POS "awaiting customer approval" modal. */
   @Get('intents/:id')
   @ApiOperation({ summary: 'Payment intent status (re-verifies with the gateway)' })
+  @ApiQuery({
+    name: 'refresh',
+    required: false,
+    type: Boolean,
+    description: 'Set false to read the stored intent without re-verifying with the gateway',
+  })
   async getIntent(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,
@@ -191,6 +208,7 @@ export class PaymentsController {
   // from the admin console); the checkout path is `POST /payments/intents`,
   // which owns the intent record the sale is gated on.
   @Post('ngenius/initialize')
+  @ApiOperation({ summary: 'Create a low-level N-Genius order/link (staff-only escape hatch)' })
   async initializeNgenius(
     @Body(new ZodValidationPipe(InitializeNgeniusSchema)) dto: InitializeNgeniusDto,
   ) {
@@ -198,6 +216,8 @@ export class PaymentsController {
   }
 
   @Get('ngenius/status')
+  @ApiOperation({ summary: 'Read a low-level N-Genius order status (staff-only)' })
+  @ApiQuery({ name: 'order', required: true, type: String, description: 'N-Genius order reference' })
   async ngeniusStatus(@Query('order') order: string) {
     return this.ngeniusService.getOrderStatus(order);
   }
@@ -210,6 +230,7 @@ export class PaymentsController {
   @Public()
   @Post('ngenius/webhook')
   @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'N-Genius webhook receiver (re-verifies the referenced intent; body never trusted)' })
   async ngeniusWebhook(
     @Req() req: any,
     @Body() payload: any,

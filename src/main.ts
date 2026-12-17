@@ -149,7 +149,7 @@ async function bootstrap() {
         .setDescription(
           'NestJS + Fastify + Drizzle + Neon — JadeXpress POS for jadexpressgh.com',
         )
-        .setVersion('1.1')
+        .setVersion('1.2')
         .addBearerAuth()
         .addTag('auth', 'Staff authentication — password & PIN login, token refresh, session rotation')
         .addTag('staff', 'Staff management, roles, shifts, activity feeds & audit logs')
@@ -162,7 +162,7 @@ async function bootstrap() {
         .addTag('refunds', 'Refund requests, approvals & restock')
         .addTag('eod', 'End-of-day cash reconciliation & variance review')
         .addTag('accounting', 'P&L, cash-flow, ledger, tax reports — all branch-scoped')
-        .addTag('payments', 'N-Genius/Stanbic payment intents, terminal slips & webhook')
+        .addTag('payments', 'N-Genius/Stanbic payment intents, outlet capabilities, terminal slips & webhook')
         .addTag('payment-authorizations', 'High-value payment authorization workflow')
         .addTag('payroll', 'Payroll cycles & payslips (manager/owner)')
         .addTag('invoicing', 'Customer invoices & proformas')
@@ -174,6 +174,11 @@ async function bootstrap() {
         .addTag('push', 'Web-push subscription management')
         .addTag('settings', 'Store settings & configuration')
         .addTag('storefront', 'Public storefront — browse, checkout, order tracking, customer auth')
+        .addTag('storefront-auth', 'Storefront customer auth — register, login/PIN, refresh, profile & PIN')
+        .addTag('storefront-orders', 'Storefront orders — checkout, pay link, payment status, tracking & fulfilment')
+        .addTag('storefront-addresses', 'Saved customer delivery addresses')
+        .addTag('storefront-branches', 'Pickup branches for storefront checkout')
+        .addTag('storefront-payments', 'Public outlet capability — which tender types the bank can actually take')
         .build();
 
       const document = SwaggerModule.createDocument(app, swaggerConfig);
