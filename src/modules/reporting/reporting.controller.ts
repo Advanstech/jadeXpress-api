@@ -78,6 +78,17 @@ export class ReportingController {
     return this.reportingService.getPerCategoryPerformance(this.resolveStoreId(u, storeId), from, to);
   }
 
+  @Get('by-tender')
+  @ApiOperation({ summary: 'Revenue and receipt count per tender type' })
+  getByTender(
+    @CurrentUser() u: JwtPayload,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @Query('storeId') storeId?: string,
+  ) {
+    return this.reportingService.getSalesByTender(this.resolveStoreId(u, storeId), from, to);
+  }
+
   @Get('heatmap')
   @ApiOperation({ summary: 'Hourly/day-of-week transaction heatmap' })
   getHeatmap(

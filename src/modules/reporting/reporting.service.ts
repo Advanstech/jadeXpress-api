@@ -138,6 +138,29 @@ export class ReportingService {
       .orderBy(desc(sql`sum(${saleItems.lineTotalPesewas})`));
   }
 
+  async getSalesByTender(storeId: string | null | undefined, from: string, to: string) {
+    const { startDate, endDate } = normalizeDateRange(from, to);
+    const conditions: any[] = [
+      inArray(sales.status, ['completed', 'partially_refunded']),
+      gte(sales.createdAt, startDate),
+      lte(sales.createdAt, endDate),
+    ];
+    if (storeId && storeId !== 'all') {
+      conditions.push(eq(sales.storeId, storeId));
+    }
+
+    return this.db
+      .select({
+        type: sales.tenderType,
+        revenue: sql<number>`coalesce(sum(${sales.totalPesewas}), 0)`,
+        count: sql<number>`count(*)`,
+      })
+      .from(sales)
+      .where(and(...conditions))
+      .groupBy(sales.tenderType)
+      .orderBy(desc(sql`sum(${sales.totalPesewas})`));
+  }
+
   async getHourlyHeatmap(storeId: string | null | undefined, from: string, to: string) {
     const { startDate, endDate } = normalizeDateRange(from, to);
     const conditions: any[] = [
