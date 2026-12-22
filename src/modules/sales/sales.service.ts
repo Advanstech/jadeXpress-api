@@ -21,13 +21,24 @@ import {
   ledgerEntries,
   organisation,
   auditLogs,
+  staffProfile,
 } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
 import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { StockAlertsService } from '../inventory/stock-alerts.service';
 import { PaymentIntentsService, PaymentIntentRow } from '../payments/payment-intents.service';
 import type { CreateSaleDto, HoldSaleDto, VoidSaleDto } from './dto/sales.dto';
 import { randomBytes } from 'crypto';
+
+/** The staff fields a sale is allowed to reveal about who served it. */
+type CashierBrief = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  role: string;
+  avatarUrl: string | null;
+};
 
 @Injectable()
 export class SalesService {
@@ -37,6 +48,7 @@ export class SalesService {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly realtime: RealtimeGateway,
     private readonly paymentIntents: PaymentIntentsService,
+    private readonly stockAlerts: StockAlertsService,
   ) {}
 
   // ── Create Sale (the hot path — must be fast & atomic) ─────────────────────
@@ -479,10 +491,40 @@ export class SalesService {
       cashierId,
     });
 
+    // Selling down to/below a reorder point must raise the alert now, not on
+    // the next manual stock adjustment.
+    await this.stockAlerts.evaluateProducts(
+      dto.items.map((i) => i.productId),
+      dto.storeId,
+    );
+
     return { sale: createdSale, alreadyExisted: false };
   }
 
   // ── Get Sale ──────────────────────────────────────────────────────────────
+  /**
+   * Who served a receipt. `staff_profile` also holds PIN and password hashes,
+   * salary, bank and next-of-kin details, so the cashier block is an explicit
+   * allow-list read by hand (the same five keys as `STAFF_BRIEF_COLUMNS`, which
+   * covers the relation-style reads) — `with: { cashier: true }` shipped the
+   * entire staff row to every device that could open the sales ledger.
+   */
+  private async cashierBriefs(cashierIds: Array<string | null | undefined>) {
+    const ids = [...new Set(cashierIds.filter((id): id is string => !!id))];
+    if (!ids.length) return new Map<string, CashierBrief>();
+    const rows = await this.db
+      .select({
+        id: staffProfile.id,
+        firstName: staffProfile.firstName,
+        lastName: staffProfile.lastName,
+        role: staffProfile.role,
+        avatarUrl: staffProfile.avatarUrl,
+      })
+      .from(staffProfile)
+      .where(inArray(staffProfile.id, ids));
+    return new Map<string, CashierBrief>(rows.map((row) => [row.id, row]));
+  }
+
   async getSaleById(
     id: string,
     storeId?: string,
@@ -497,9 +539,9 @@ export class SalesService {
 
     const sale = await this.db.query.sales.findFirst({
       where: and(...conditions),
-      with: { cashier: true },
     });
     if (!sale) throw new NotFoundException('Sale not found');
+    const cashiers = await this.cashierBriefs([sale.cashierId]);
 
     const items = await this.db
       .select({
@@ -543,7 +585,12 @@ export class SalesService {
       .from(payments)
       .where(eq(payments.saleId, id));
 
-    return { ...sale, items, payments: tenderRows };
+    return {
+      ...sale,
+      cashier: (sale.cashierId && cashiers.get(sale.cashierId)) || null,
+      items,
+      payments: tenderRows,
+    };
   }
 
   // ── List Sales ────────────────────────────────────────────────────────────
@@ -574,7 +621,6 @@ export class SalesService {
       this.db.query.sales.findMany({
         where,
         with: {
-          cashier: true,
           items: {
             columns: { productNameSnapshot: true, quantity: true },
           },
@@ -586,7 +632,16 @@ export class SalesService {
       this.db.select({ count: sql<number>`count(*)` }).from(sales).where(where),
     ]);
 
-    return paginate(data, Number(count), page, limit);
+    const cashiers = await this.cashierBriefs(data.map((sale) => sale.cashierId));
+    return paginate(
+      data.map((sale) => ({
+        ...sale,
+        cashier: (sale.cashierId && cashiers.get(sale.cashierId)) || null,
+      })),
+      Number(count),
+      page,
+      limit,
+    );
   }
 
   /** Per-day buckets for the sales-history trend chart — completed sales only. */
@@ -661,6 +716,7 @@ export class SalesService {
       throw new ConflictException('Cannot void a refunded sale — stock was already restored via refund');
     }
 
+    const touchedProductIds = new Set<string>();
     const updated = await this.db.transaction(async (tx) => {
       const [locked] = await tx
         .select()
@@ -675,6 +731,7 @@ export class SalesService {
         .select()
         .from(saleItems)
         .where(eq(saleItems.saleId, dto.saleId));
+      for (const item of items) touchedProductIds.add(item.productId);
 
       // ── Batch stock operations (eliminates N+1 inside transaction) ──────────
       const qtyByProduct = new Map<string, number>();
@@ -824,6 +881,9 @@ export class SalesService {
       receiptNumber: sale.receiptNumber,
       voidedById: staffId,
     });
+
+    // Restocked units may have lifted products back above their reorder point.
+    await this.stockAlerts.evaluateProducts([...touchedProductIds], sale.storeId);
 
     return updated;
   }

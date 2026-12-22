@@ -4,9 +4,9 @@ import {
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
-import { eq, and, ilike, or, lte, gte, sql, desc, asc, inArray } from 'drizzle-orm';
+import { eq, and, ne, ilike, or, lte, gte, sql, desc, asc, inArray } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
-import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { StockAlertsService } from './stock-alerts.service';
 import {
   products,
   categories,
@@ -34,6 +34,7 @@ import type {
   CreateCategoryDto,
 } from './dto/inventory.dto';
 import { titleCase } from '../../common/utils/normalize';
+import { fallbackSku, generateSku, normaliseSku } from '../../common/utils/sku';
 
 const CATEGORY_SLUG_ALIASES: Record<string, string[]> = {
   vitamins: ['vitamins-minerals', 'vitamins'],
@@ -53,7 +54,7 @@ const CATEGORY_SLUG_ALIASES: Record<string, string[]> = {
 export class InventoryService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
-    private readonly realtime: RealtimeGateway,
+    private readonly stockAlerts: StockAlertsService,
     private readonly config: ConfigService,
   ) {}
 
@@ -493,24 +494,91 @@ export class InventoryService {
     }
   }
 
-  async createProduct(dto: CreateProductDto, storeId?: string, staffId?: string) {
-    const normalizedDto = { ...dto, name: titleCase(dto.name) };
-    const existing = await this.db
+  // ── SKU helpers ───────────────────────────────────────────────────────────
+  private async findProductIdBySku(sku: string): Promise<string | null> {
+    const [existing] = await this.db
       .select({ id: products.id })
       .from(products)
-      .where(eq(products.sku, normalizedDto.sku))
+      .where(sql`upper(btrim(${products.sku})) = ${sku}`)
       .limit(1);
+    return existing?.id ?? null;
+  }
 
-    if (existing.length > 0) {
-      throw new ConflictException(`SKU '${normalizedDto.sku}' already exists`);
+  private async generateUniqueSku(name: string): Promise<string> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = generateSku(name);
+      if (!(await this.findProductIdBySku(candidate))) return candidate;
+    }
+    return fallbackSku(name);
+  }
+
+  // Drizzle wraps driver errors (DrizzleQueryError.cause), so read either level.
+  private uniqueViolationConstraint(error: unknown): string | null {
+    const err = error as {
+      code?: string;
+      constraint?: string;
+      cause?: { code?: string; constraint?: string };
+    };
+    const source = err?.code === '23505' ? err : err?.cause;
+    if (source?.code !== '23505') return null;
+    return source.constraint ?? '';
+  }
+
+  private isSkuUniqueViolation(error: unknown): boolean {
+    // `product_sku_unique` (exact) or `product_sku_upper_unique` (case-insensitive).
+    // Any other constraint (e.g. slug) keeps its original error.
+    return /sku/i.test(this.uniqueViolationConstraint(error) ?? '');
+  }
+
+  async createProduct(dto: CreateProductDto, storeId?: string, staffId?: string) {
+    const name = titleCase(dto.name);
+    const requestedSku = normaliseSku(dto.sku);
+
+    if (requestedSku) {
+      const existing = await this.findProductIdBySku(requestedSku);
+      if (existing) {
+        throw new ConflictException(`SKU '${requestedSku}' already exists`);
+      }
     }
 
-    // Storefront sync — every product needs a public slug for /product/[slug] URLs
-    const slug = normalizedDto.slug?.trim() || await this.generateUniqueSlug(normalizedDto.name);
-    const [product] = await this.db.insert(products).values({ ...normalizedDto, slug }).returning();
-    if (product) {
-      await this.recordProductAudit('PRODUCT_CREATED', product.id, staffId, storeId, { name: product.name, sku: product.sku });
+    // Storefront sync — every product needs a public slug for /product/[slug] URLs.
+    // A generated slug is re-rolled below if another till inserts the same name
+    // between our check and the insert; a caller-supplied slug is never replaced.
+    const slugIsGenerated = !dto.slug?.trim();
+    let slug = dto.slug?.trim() || (await this.generateUniqueSlug(name));
+
+    // A blank/omitted SKU is allocated here: readable head from the name plus
+    // crypto-random chunks, checked against the catalogue and retried if a
+    // concurrent create wins the race. A supplied SKU is never overwritten.
+    let product: typeof products.$inferSelect | undefined;
+    for (let attempt = 0; attempt < 5 && !product; attempt++) {
+      const candidate =
+        requestedSku ||
+        (attempt < 4 ? await this.generateUniqueSku(name) : fallbackSku(name));
+      try {
+        [product] = await this.db
+          .insert(products)
+          .values({ ...dto, name, sku: candidate, slug })
+          .returning();
+      } catch (error) {
+        const constraint = this.uniqueViolationConstraint(error);
+        if (constraint === null) throw error;
+        if (/sku/i.test(constraint)) {
+          if (requestedSku) {
+            throw new ConflictException(`SKU '${requestedSku}' already exists`);
+          }
+          // Generated SKU lost a race — the loop rolls a fresh one.
+        } else if (/slug/i.test(constraint) && slugIsGenerated) {
+          slug = await this.generateUniqueSlug(name);
+        } else {
+          throw error;
+        }
+      }
     }
+    if (!product) {
+      throw new ConflictException('Could not allocate a unique SKU — please try again');
+    }
+    await this.recordProductAudit('PRODUCT_CREATED', product.id, staffId, storeId, { name: product.name, sku: product.sku });
 
     // Auto-create a stock item row so the product appears in inventory immediately
     if (storeId && product) {
@@ -531,9 +599,30 @@ export class InventoryService {
 
   async updateProduct(id: string, dto: UpdateProductDto, staffId?: string, storeId?: string) {
     // Storefront sync — backfill a slug for legacy products when they get edited
-    const setValues: UpdateProductDto = { ...dto };
+    const { sku: incomingSku, ...rest } = dto;
+    const setValues: Omit<UpdateProductDto, 'sku'> & { sku?: string } = { ...rest };
     if (dto.name) {
       setValues.name = titleCase(dto.name);
+    }
+    if (incomingSku !== undefined) {
+      const sku = normaliseSku(incomingSku);
+      if (sku) {
+        const duplicate = await this.db
+          .select({ id: products.id })
+          .from(products)
+          .where(
+            and(
+              sql`upper(btrim(${products.sku})) = ${sku}`,
+              ne(products.id, id),
+            ),
+          )
+          .limit(1);
+        if (duplicate.length > 0) {
+          throw new ConflictException(`SKU '${sku}' already exists`);
+        }
+        setValues.sku = sku;
+      }
+      // A blank SKU never erases the code a product already carries.
     }
     if (setValues.name && !dto.slug) {
       const [current] = await this.db
@@ -546,11 +635,19 @@ export class InventoryService {
       }
     }
 
-    const [product] = await this.db
-      .update(products)
-      .set({ ...setValues, updatedAt: new Date() })
-      .where(eq(products.id, id))
-      .returning();
+    let product: typeof products.$inferSelect | undefined;
+    try {
+      [product] = await this.db
+        .update(products)
+        .set({ ...setValues, updatedAt: new Date() })
+        .where(eq(products.id, id))
+        .returning();
+    } catch (error) {
+      if (this.isSkuUniqueViolation(error)) {
+        throw new ConflictException(`SKU '${setValues.sku}' already exists`);
+      }
+      throw error;
+    }
 
     if (!product) throw new NotFoundException('Product not found');
     await this.recordProductAudit('PRODUCT_UPDATED', product.id, staffId, storeId, { name: product.name, sku: product.sku, changed: Object.keys(dto) });
@@ -673,7 +770,8 @@ export class InventoryService {
     });
 
     await this.upsertStockItem(dto.productId, dto.storeId, dto.quantityReceived);
-    await this.checkAndCreateAlerts(dto.productId, dto.storeId, batch.id);
+    await this.stockAlerts.evaluateProduct(dto.productId, dto.storeId);
+    await this.stockAlerts.evaluateBatch(batch.id);
 
     return batch;
   }
@@ -702,7 +800,7 @@ export class InventoryService {
     });
 
     const item = await this.upsertStockItem(dto.productId, dto.storeId, delta);
-    await this.checkAndCreateAlerts(dto.productId, dto.storeId);
+    await this.stockAlerts.evaluateProduct(dto.productId, dto.storeId);
 
     return item;
   }
@@ -933,96 +1031,4 @@ export class InventoryService {
     return alert;
   }
 
-  // ── Internal: auto-generate stock alerts ─────────────────────────────────
-  private async checkAndCreateAlerts(productId: string, storeId: string, batchId?: string) {
-    const [product] = await this.db
-      .select()
-      .from(products)
-      .where(eq(products.id, productId))
-      .limit(1);
-
-    const stockItem = await this.getStockItem(productId, storeId);
-    if (!stockItem || !product) return;
-
-    const qty = stockItem.quantityOnHand;
-
-    // Low / out-of-stock alert
-    if (qty === 0) {
-      const [alert] = await this.db.insert(stockAlerts).values({
-        productId,
-        storeId,
-        type: 'out_of_stock',
-        severity: 'critical',
-        message: `${product.name} is out of stock`,
-        quantityOnHand: 0,
-      }).onConflictDoNothing().returning();
-
-      if (alert) {
-        this.realtime.broadcastStockAlert(storeId, {
-          alertId: alert.id,
-          productId,
-          type: 'out_of_stock',
-          severity: 'critical',
-          message: `${product.name} is out of stock`,
-        });
-      }
-    } else if (qty <= product.reorderPoint) {
-      const [alert] = await this.db.insert(stockAlerts).values({
-        productId,
-        storeId,
-        type: 'low_stock',
-        severity: 'warning',
-        message: `${product.name} is below reorder point (${qty} remaining)`,
-        quantityOnHand: qty,
-      }).onConflictDoNothing().returning();
-
-      if (alert) {
-        this.realtime.broadcastStockAlert(storeId, {
-          alertId: alert.id,
-          productId,
-          type: 'low_stock',
-          severity: 'warning',
-          message: `${product.name} is below reorder point (${qty} remaining)`,
-        });
-      }
-    }
-
-    // Expiry alert for the batch
-    if (batchId) {
-      const [batch] = await this.db
-        .select()
-        .from(stockBatches)
-        .where(eq(stockBatches.id, batchId))
-        .limit(1);
-
-      if (batch?.expiryDate) {
-        const daysToExpiry = Math.ceil(
-          (new Date(batch.expiryDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24),
-        );
-
-        if (daysToExpiry <= 90) {
-          const [alert] = await this.db.insert(stockAlerts).values({
-            productId,
-            storeId,
-            batchId,
-            type: daysToExpiry <= 30 ? 'expiry_critical' : 'expiry_soon',
-            severity: daysToExpiry <= 30 ? 'critical' : 'warning',
-            message: `Batch ${batch.batchNumber ?? batchId} of ${product.name} expires in ${daysToExpiry} days`,
-            quantityOnHand: batch.quantityRemaining,
-            expiryDate: batch.expiryDate,
-          }).onConflictDoNothing().returning();
-
-          if (alert) {
-            this.realtime.broadcastStockAlert(storeId, {
-              alertId: alert.id,
-              productId,
-              type: alert.type,
-              severity: alert.severity,
-              message: `Batch ${batch.batchNumber ?? batchId} of ${product.name} expires in ${daysToExpiry} days`,
-            });
-          }
-        }
-      }
-    }
-  }
 }

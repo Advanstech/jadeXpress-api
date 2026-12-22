@@ -32,10 +32,14 @@ import type {
   PayPurchaseOrderDto,
 } from './dto/suppliers.dto';
 import { titleCase, normalizeForCompare } from '../../common/utils/normalize';
+import { StockAlertsService } from '../inventory/stock-alerts.service';
 
 @Injectable()
 export class SuppliersService {
-  constructor(@Inject(DRIZZLE) private readonly db: DrizzleDB) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly stockAlerts: StockAlertsService,
+  ) {}
 
   async list(query: PaginationDto & { includeInactive?: boolean }) {
     const { page, limit, search, includeInactive } = query;
@@ -333,7 +337,9 @@ export class SuppliersService {
 
   // ── Delete Invoice ────────────────────────────────────────────────────────────
   async deleteInvoice(id: string, storeId?: string) {
-    return this.db.transaction(async (tx) => {
+    const reversedProductIds = new Set<string>();
+    let reversedStoreId: string | undefined;
+    const result = await this.db.transaction(async (tx) => {
       const [invoice] = await tx.select().from(supplierInvoices).where(eq(supplierInvoices.id, id));
       if (!invoice) {
         throw new NotFoundException('Invoice not found');
@@ -406,6 +412,8 @@ export class SuppliersService {
               );
             }
             for (const [productId, qty] of reversalByProduct) {
+              reversedProductIds.add(productId);
+              reversedStoreId = po.storeId;
               await tx
                 .update(stockItems)
                 .set({
@@ -505,6 +513,13 @@ export class SuppliersService {
         message: 'Invoice deleted — stock reversed, and any products this invoice created were removed',
       };
     });
+
+    // Reversing a receipt can drop a product to/below its reorder point.
+    if (reversedStoreId && reversedProductIds.size > 0) {
+      await this.stockAlerts.evaluateProducts([...reversedProductIds], reversedStoreId);
+    }
+
+    return result;
   }
 
   // ── Check if invoice number already exists (for frontend pre-check) ─────────
@@ -608,12 +623,15 @@ export class SuppliersService {
 
     const [invoice] = await this.db.select().from(supplierInvoices).where(eq(supplierInvoices.purchaseOrderId, id)).limit(1);
 
+    const touchedProductIds = new Set<string>();
     await this.db.transaction(async (tx) => {
       let totalCostDiff = 0;
       
       for (const item of dto.items) {
         const [poItem] = await tx.select().from(purchaseItems).where(eq(purchaseItems.id, item.purchaseItemId)).limit(1);
         if (!poItem) continue;
+        touchedProductIds.add(poItem.productId);
+        touchedProductIds.add(item.productId);
 
         const productChanged = item.productId !== poItem.productId;
         const deltaQty = item.quantityReceived - poItem.quantityReceived;
@@ -790,6 +808,9 @@ export class SuppliersService {
         );
     });
 
+    // Edited quantities can take stock down to/below its reorder point.
+    await this.stockAlerts.evaluateProducts([...touchedProductIds], po.storeId);
+
     return { success: true };
   }
 
@@ -802,6 +823,8 @@ export class SuppliersService {
       .limit(1);
     if (!po || (storeId && po.storeId !== storeId)) throw new NotFoundException('Purchase order not found');
 
+    const receivedBatches: string[] = [];
+    const touchedProducts = new Set<string>();
     await this.db.transaction(async (tx) => {
       for (const received of dto.items) {
         const [poItem] = await tx
@@ -828,6 +851,8 @@ export class SuppliersService {
           costPricePesewas: poItem.unitCostPesewas,
           expiryDate: received.expiryDate ?? poItem.expiryDate,
         }).returning();
+        receivedBatches.push(batch.id);
+        touchedProducts.add(poItem.productId);
 
         const [existing] = await tx
           .select()
@@ -910,6 +935,12 @@ export class SuppliersService {
         });
       }
     });
+
+    // Receiving stock can clear low/out-of-stock alerts and create expiry ones.
+    await this.stockAlerts.evaluateProducts([...touchedProducts], po.storeId);
+    for (const batchId of receivedBatches) {
+      await this.stockAlerts.evaluateBatch(batchId);
+    }
 
     return { success: true, purchaseOrderId: po.id };
   }
@@ -1009,7 +1040,9 @@ export class SuppliersService {
 
     if (!po || (storeId && po.storeId !== storeId)) throw new NotFoundException('Purchase order not found');
 
-    return await this.db.transaction(async (tx) => {
+    const createdBatches: string[] = [];
+    const touchedProducts = new Set<string>();
+    const result = await this.db.transaction(async (tx) => {
       // Sync edited prices to products
       if (items && items.length > 0) {
         for (const item of items) {
@@ -1056,6 +1089,8 @@ export class SuppliersService {
             costPricePesewas: item.unitCostPesewas,
             expiryDate: item.expiryDate,
           }).returning();
+          createdBatches.push(batch.id);
+          touchedProducts.add(item.productId);
 
           const [existing] = await tx
             .select()
@@ -1160,6 +1195,14 @@ export class SuppliersService {
 
       return { ...approved, items: updatedPoItems };
     });
+
+    // First approval auto-receives the order — refresh stock and expiry alerts.
+    await this.stockAlerts.evaluateProducts([...touchedProducts], po.storeId);
+    for (const batchId of createdBatches) {
+      await this.stockAlerts.evaluateBatch(batchId);
+    }
+
+    return result;
   }
 
   async rejectPurchaseOrder(id: string, staffId: string, storeId?: string, notes?: string) {
@@ -1178,7 +1221,8 @@ export class SuppliersService {
       throw new BadRequestException('Cannot reject a purchase order that already has payments recorded');
     }
 
-    return await this.db.transaction(async (tx) => {
+    const reversedProductIds = new Set<string>();
+    const result = await this.db.transaction(async (tx) => {
       // Reverse any auto-received stock batches that have not been sold
       const batches = await tx
         .select()
@@ -1195,6 +1239,7 @@ export class SuppliersService {
       }
 
       for (const [productId, qty] of reversalByProduct) {
+        reversedProductIds.add(productId);
         await tx
           .update(stockItems)
           .set({
@@ -1250,5 +1295,12 @@ export class SuppliersService {
 
       return po;
     });
+
+    // Rejecting an auto-received order removes its stock — re-check alerts.
+    if (reversedProductIds.size > 0) {
+      await this.stockAlerts.evaluateProducts([...reversedProductIds], existingPo.storeId);
+    }
+
+    return result;
   }
 }

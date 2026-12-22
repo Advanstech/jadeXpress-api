@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, Inject } from '@nestjs/common';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { payrollCycles, payslips, staffProfile, ledgerEntries } from '../../database/schema';
+import { STAFF_BRIEF_COLUMNS, STAFF_PAYROLL_COLUMNS } from '../../common/utils/staff-projection';
 import { eq, and, desc } from 'drizzle-orm';
 
 @Injectable()
@@ -12,7 +13,7 @@ export class PayrollService {
       where: eq(payrollCycles.storeId, storeId),
       orderBy: [desc(payrollCycles.periodYear), desc(payrollCycles.periodMonth)],
       with: {
-        processedBy: true,
+        processedBy: { columns: STAFF_BRIEF_COLUMNS },
       },
     });
   }
@@ -22,11 +23,15 @@ export class PayrollService {
       where: storeId
         ? and(eq(payrollCycles.id, id), eq(payrollCycles.storeId, storeId))
         : eq(payrollCycles.id, id),
+      // A cycle lists every employee's pay, so the embedded person rows are an
+      // explicit allow-list: the payslip print view needs the bank, mobile-money
+      // and statutory numbers, but never the PIN/password hashes, the default
+      // salary, the ID document or next of kin.
       with: {
-        processedBy: true,
+        processedBy: { columns: STAFF_BRIEF_COLUMNS },
         payslips: {
           with: {
-            staff: true,
+            staff: { columns: STAFF_PAYROLL_COLUMNS },
           }
         },
       },

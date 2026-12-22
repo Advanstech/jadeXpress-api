@@ -20,6 +20,7 @@ import { EmailService } from '../email/email.service';
 import { PaymentsService } from '../payments/payments.service';
 import { NgeniusService } from '../payments/ngenius.service';
 import { PaymentIntentsService } from '../payments/payment-intents.service';
+import { StockAlertsService } from '../inventory/stock-alerts.service';
 
 /** The claims needed to scope storefront orders for a customer or staff token. */
 export interface OrderViewer {
@@ -38,6 +39,7 @@ export class OrdersService implements OnModuleInit {
     private readonly ngenius: NgeniusService,
     private readonly intents: PaymentIntentsService,
     private readonly config: ConfigService,
+    private readonly stockAlerts: StockAlertsService,
   ) {}
 
   /**
@@ -262,6 +264,14 @@ export class OrdersService implements OnModuleInit {
 
       return order;
     });
+
+    // Online orders reserve stock from the fulfilment store — check the shelf
+    // level and alert managers if this order pushed anything under its reorder
+    // point (before any confirmation email is sent).
+    await this.stockAlerts.evaluateProducts(
+      dto.items.filter((i) => i.productId).map((i) => i.productId!),
+      storeId,
+    );
 
     // No email here for online orders: an order only counts as confirmed once
     // the money has actually arrived, so the confirmation is sent from markPaid
@@ -831,6 +841,17 @@ export class OrdersService implements OnModuleInit {
 
         return claimed;
       });
+      if (updated) {
+        // Cancelling released units back to the shelf — re-check the products.
+        const restored = await this.db
+          .select({ productId: storefrontOrderItems.productId })
+          .from(storefrontOrderItems)
+          .where(eq(storefrontOrderItems.orderId, id));
+        await this.stockAlerts.evaluateProducts(
+          restored.map((r) => r.productId).filter((p): p is string => Boolean(p)),
+          storeId,
+        );
+      }
       return updated ?? this.getOrderById(id);
     }
 

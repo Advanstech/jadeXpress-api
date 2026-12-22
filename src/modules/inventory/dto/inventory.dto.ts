@@ -1,7 +1,9 @@
 import { z } from 'zod';
 
 export const CreateProductSchema = z.object({
-  sku: z.string().min(1).max(100),
+  // Optional on purpose: when omitted or blank the service allocates a unique
+  // SKU (NAME8CH-XXXX-YYYY) so no product can ever land without one.
+  sku: z.string().trim().max(100).optional().nullable(),
   barcode: z.string().max(100).optional().nullable(),
   name: z.string().min(1).max(255),
   slug: z.string().min(1).max(255).optional().nullable(),

@@ -11,6 +11,7 @@ import * as bcrypt from 'bcrypt';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { staffProfile, shiftReconciliation, stores } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
+import { STAFF_BRIEF_COLUMNS } from '../../common/utils/staff-projection';
 import type { CreateStaffDto, UpdateStaffDto, ChangePinDto, ClockInDto, ClockOutDto, BranchSwitchDto } from './dto/staff.dto';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 
@@ -489,7 +490,11 @@ export class StaffService {
       this.db.query.auditLogs.findMany({
         where,
         with: {
-          staff: true,
+          // The feed shows who acted and in what capacity — an identity brief.
+          // Reading the whole row and deleting two hash columns afterwards used
+          // to leak salary, bank, SSNIT/TIN and next-of-kin to every device
+          // that could open Activity Logs.
+          staff: { columns: STAFF_BRIEF_COLUMNS },
           store: { columns: { id: true, name: true, code: true } },
         },
         orderBy: [desc(auditLogs.createdAt)],
@@ -502,16 +507,7 @@ export class StaffService {
         .where(where),
     ]);
 
-    // sanitize staff inside logs to not leak passwordHash
-    const sanitizedData = data.map((log: any) => {
-      if (log.staff) {
-        delete log.staff.pinHash;
-        delete log.staff.passwordHash;
-      }
-      return log;
-    });
-
-    return paginate(sanitizedData, Number(count), page, limit);
+    return paginate(data, Number(count), page, limit);
   }
 
   /**

@@ -2,6 +2,7 @@ import { Injectable, Inject, NotFoundException, BadRequestException } from '@nes
 import { eq, and, desc, sql, inArray } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { StockAlertsService } from '../inventory/stock-alerts.service';
 import {
   refundRequests,
   refundItems,
@@ -22,6 +23,7 @@ export class RefundsService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly realtime: RealtimeGateway,
+    private readonly stockAlerts: StockAlertsService,
   ) {}
 
   async list(
@@ -78,6 +80,7 @@ export class RefundsService {
     const canAutoApprove = isManager;
     const status = canAutoApprove ? 'approved' : 'pending_approval';
     const authorizedById = canAutoApprove ? (dto.authorizedById || initiatedById) : null;
+    let restockedProductIds: string[] = [];
 
     const createdRefund = await this.db.transaction(async (tx) => {
       // ── Validate the sale (server-side, never trust client payload) ────────
@@ -127,6 +130,12 @@ export class RefundsService {
         const unitPricePesewas = Math.round(si.lineTotalPesewas / si.quantity);
         return { ...i, unitPricePesewas };
       });
+
+      if (status === 'approved') {
+        restockedProductIds = validatedItems
+          .filter((i) => i.restockToInventory)
+          .map((i) => i.productId);
+      }
 
       const totalAmountPesewas = validatedItems.reduce(
         (sum, i) => sum + i.unitPricePesewas * i.quantity,
@@ -183,6 +192,8 @@ export class RefundsService {
         saleId: dto.saleId,
         totalAmountPesewas: createdRefund.totalAmountPesewas,
       });
+      // Restocked units may have cleared a low/out-of-stock condition.
+      await this.stockAlerts.evaluateProducts(restockedProductIds, dto.storeId);
     }
 
     return result;
@@ -225,6 +236,11 @@ export class RefundsService {
       saleId: refundData.saleId,
       totalAmountPesewas: refundData.totalAmountPesewas,
     });
+
+    await this.stockAlerts.evaluateProducts(
+      refundData.items.filter((i: any) => i.restockToInventory).map((i: any) => i.productId),
+      refundData.storeId,
+    );
 
     return this.getById(id);
   }

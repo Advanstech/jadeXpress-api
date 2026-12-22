@@ -11,7 +11,8 @@
 import { Injectable, Inject, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { eq, and, or, desc } from 'drizzle-orm';
-import sharp from 'sharp';
+import sharp from '../../common/utils/sharp';
+import { generateSku } from '../../common/utils/sku';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import {
   products,
@@ -237,7 +238,7 @@ Extract product details into a clean JSON object ONLY (no markdown formatting, n
     return {
       extractedData: {
         name: productName,
-        sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
+        sku: generateSku(productName),
         description: '',
         category: 'General Inventory',
         unit: 'piece',

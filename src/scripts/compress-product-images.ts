@@ -14,7 +14,7 @@ import { drizzle } from 'drizzle-orm/neon-serverless';
 import * as schema from '../database/schema';
 import { eq, sql, isNotNull } from 'drizzle-orm';
 import { products } from '../database/schema/inventory';
-import sharp from 'sharp';
+import sharp from '../common/utils/sharp';
 import { v2 as cloudinary } from 'cloudinary';
 
 const MAX_DIM = 600;

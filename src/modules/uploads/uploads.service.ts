@@ -1,7 +1,29 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { v2 as cloudinary } from 'cloudinary';
-import sharp from 'sharp';
+import sharp from '../../common/utils/sharp';
+import { cutoutProductPhoto, type CropRect } from './product-cutout';
+
+interface CutoutMetaSource {
+  transparent: boolean;
+  confidence: 'high' | 'low';
+  removedRatio: number;
+  fragments: number;
+  width: number;
+  height: number;
+}
+
+/** What the client needs to know about a processed pack shot. */
+function cutoutMeta(cutout: CutoutMetaSource) {
+  return {
+    transparent: cutout.transparent,
+    confidence: cutout.confidence,
+    removedRatio: Number(cutout.removedRatio.toFixed(3)),
+    fragments: cutout.fragments,
+    width: cutout.width,
+    height: cutout.height,
+  };
+}
 
 @Injectable()
 export class UploadsService {
@@ -22,23 +44,70 @@ export class UploadsService {
     return this.cloudinaryConfigured;
   }
 
+  /** Split a data URL into its mime type and raw base64 payload. */
+  private decode(input: string): { mimeType: string; base64: string } {
+    if (!input.startsWith('data:')) return { mimeType: 'image/jpeg', base64: input };
+    const parts = input.split(';base64,');
+    if (parts.length !== 2) throw new BadRequestException('Expected a base64 image or a data URL');
+    return { mimeType: parts[0].replace('data:', ''), base64: parts[1] };
+  }
+
+  /**
+   * Turn a phone photo into a catalogue pack shot: the framing crop is applied,
+   * the plain backdrop is removed, the picture is enhanced and the cut-out is
+   * centred on a transparent square — the same shape as `/products/*.png`.
+   */
+  async uploadProductPhoto(
+    base64OrDataUrl: string,
+    options: { folder?: string; crop?: CropRect } = {},
+  ): Promise<{
+    url: string;
+    provider: string;
+    transparent: boolean;
+    confidence: 'high' | 'low';
+    removedRatio: number;
+    fragments: number;
+    width: number;
+    height: number;
+  }> {
+    const { mimeType, base64 } = this.decode(base64OrDataUrl);
+    if (!mimeType.startsWith('image/')) {
+      throw new BadRequestException(`Unsupported file type: ${mimeType}`);
+    }
+    const folder = options.folder ?? 'products';
+
+    let cutout;
+    try {
+      cutout = await cutoutProductPhoto(Buffer.from(base64, 'base64'), { crop: options.crop });
+    } catch (err: any) {
+      if (err instanceof BadRequestException) throw err;
+      throw new BadRequestException('That file is not a readable image');
+    }
+
+    const dataUrl = `data:image/png;base64,${cutout.buffer.toString('base64')}`;
+    if (this.cloudinaryConfigured) {
+      try {
+        // PNG (not `fetch_format: auto`) so the alpha channel survives delivery.
+        const result = await cloudinary.uploader.upload(dataUrl, {
+          folder: `jadexpress/${folder}`,
+          resource_type: 'image',
+          transformation: [{ fetch_format: 'png' }],
+        });
+        return { url: result.secure_url, provider: 'cloudinary', ...cutoutMeta(cutout) };
+      } catch (err: any) {
+        console.warn('[UPLOADS] Cloudinary product-photo upload failed, storing inline:', err?.message);
+      }
+    }
+    return { url: dataUrl, provider: 'local-base64', ...cutoutMeta(cutout) };
+  }
+
   /**
    * Upload an image to Cloudinary (or return compressed base64 as fallback).
    * Accepts a base64 data URL or raw base64 string.
    */
   async uploadImage(base64OrDataUrl: string, folder = 'products'): Promise<{ url: string; provider: string }> {
     // Extract raw base64 + mime type from data URL
-    let rawBase64 = base64OrDataUrl;
-    let mimeType = 'image/jpeg';
-
-    if (base64OrDataUrl.startsWith('data:')) {
-      const parts = base64OrDataUrl.split(';base64,');
-      if (parts.length === 2) {
-        mimeType = parts[0].replace('data:', '');
-        rawBase64 = parts[1];
-      }
-    }
-
+    const { mimeType, base64: rawBase64 } = this.decode(base64OrDataUrl);
     const buffer = Buffer.from(rawBase64, 'base64');
 
     // PDFs (scanned invoices) can't go through sharp — upload raw.

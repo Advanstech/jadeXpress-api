@@ -6,9 +6,10 @@ import { InventoryService } from './inventory.service';
 import { TransferService } from './transfer.service';
 import { RealtimeModule } from '../realtime/realtime.module';
 import { AiModule } from '../ai/ai.module';
+import { StockAlertsModule } from './stock-alerts.module';
 
 @Module({
-  imports: [RealtimeModule, AiModule],
+  imports: [RealtimeModule, AiModule, StockAlertsModule],
   controllers: [InventoryController, StorefrontController, TransferController],
   providers: [InventoryService, TransferService],
   exports: [InventoryService, TransferService],

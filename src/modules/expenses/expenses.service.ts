@@ -4,6 +4,7 @@ import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { expenses, expenseCategories, ledgerEntries, staffProfile } from '../../database/schema';
 import { paginate, PaginationDto } from '../../common/dto/pagination.dto';
 import { canViewAllStaffWork } from '../../common/utils/branch-scope';
+import { STAFF_BRIEF_COLUMNS } from '../../common/utils/staff-projection';
 import type { CreateExpenseCategoryDto, CreateExpenseDto, UpdateExpenseDto } from './dto/expenses.dto';
 
 @Injectable()
@@ -48,7 +49,7 @@ export class ExpensesService {
         where,
         with: {
           category: true,
-          recordedBy: true,
+          recordedBy: { columns: STAFF_BRIEF_COLUMNS },
         },
         orderBy: [desc(expenses.expenseDate)],
         limit,
@@ -58,7 +59,9 @@ export class ExpensesService {
     ]);
 
     // Flatten relations for the frontend table — it expects `category.name`,
-    // `loggedBy.name`, and a top-level `date` field.
+    // `loggedBy.name`, and a top-level `date` field. `recordedBy` stays in the
+    // response because `...e` spreads the row, so it is projected to the
+    // identity allow-list above rather than scrubbed here.
     const flattened = data.map((e: any) => ({
       ...e,
       date: e.expenseDate,
@@ -67,7 +70,6 @@ export class ExpensesService {
       loggedBy: e.recordedBy
         ? { id: e.recordedBy.id, name: `${e.recordedBy.firstName} ${e.recordedBy.lastName}`.trim() }
         : undefined,
-      // Strip sensitive fields from embedded staff
       category: e.category ? { id: e.category.id, name: e.category.name } : undefined,
     }));
 
@@ -80,13 +82,16 @@ export class ExpensesService {
     if (viewer && !canViewAllStaffWork(viewer.role)) {
       conditions.push(eq(expenses.recordedById, viewer.sub));
     }
-    const [expense] = await this.db.query.expenses.findFirst({
+    // `findFirst` answers the row, not an array. Destructuring it as
+    // `const [expense] =` threw "TypeError: (intermediate value) is not
+    // iterable", so every GET /expenses/:id returned 500.
+    const expense = await this.db.query.expenses.findFirst({
       where: and(...conditions),
       with: {
         category: true,
-        recordedBy: true,
+        recordedBy: { columns: STAFF_BRIEF_COLUMNS },
       },
-    }) as any;
+    });
     if (!expense) throw new NotFoundException('Expense not found');
     return {
       ...expense,

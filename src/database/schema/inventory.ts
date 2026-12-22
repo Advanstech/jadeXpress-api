@@ -23,8 +23,9 @@ import {
   jsonb,
   doublePrecision,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   productStatusEnum,
   productTypeEnum,
@@ -130,6 +131,8 @@ export const products = pgTable(
   },
   (t) => [
     index('product_sku_idx').on(t.sku),
+    // Case-insensitive SKU uniqueness — mirrors migration 0022.
+    uniqueIndex('product_sku_upper_unique').on(sql`upper(btrim(${t.sku}))`),
     index('product_barcode_idx').on(t.barcode),
     index('product_slug_idx').on(t.slug),
     index('product_category_idx').on(t.categoryId),
@@ -243,6 +246,9 @@ export const stockAlerts = pgTable(
   (t) => [
     index('stock_alert_product_idx').on(t.productId, t.storeId),
     index('stock_alert_store_dismissed_idx').on(t.storeId, t.isDismissed),
+    uniqueIndex('stock_alert_active_unique_idx')
+      .on(t.productId, t.storeId, t.type)
+      .where(sql`"is_dismissed" = false AND "type" IN ('low_stock', 'out_of_stock')`),
   ],
 );
 

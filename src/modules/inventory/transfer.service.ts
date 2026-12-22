@@ -8,6 +8,7 @@ import {
 import { eq, and, sql, desc, asc, or, ilike, gte, inArray } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { StockAlertsService } from './stock-alerts.service';
 import {
   stores,
   stockItems,
@@ -25,6 +26,7 @@ export class TransferService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly realtimeGateway: RealtimeGateway,
+    private readonly stockAlerts: StockAlertsService,
   ) {}
 
   async listTransfers(query?: {
@@ -288,7 +290,7 @@ export class TransferService {
       };
     });
 
-    return this.db.transaction(async (tx) => {
+    const result = await this.db.transaction(async (tx) => {
       const isInstant = Boolean(data.instantTransfer);
       const initialStatus = isInstant ? 'approved' : 'pending_approval';
 
@@ -497,10 +499,23 @@ export class TransferService {
         status: initialStatus,
       };
     });
+
+    if (data.instantTransfer) {
+      // Stock moved out of the source branch and into the destination —
+      // re-evaluate both shelves against their reorder points.
+      const productIds = resolvedItems.map((item) => item.productId);
+      await this.stockAlerts.evaluateProducts(productIds, data.fromStoreId);
+      await this.stockAlerts.evaluateProducts(productIds, data.toStoreId);
+    }
+
+    return result;
   }
 
   async approveTransfer(id: string, data: TransferApprovalDto, userId: string, scopedStoreId: string, role: string) {
-    return this.db.transaction(async (tx) => {
+    const movedProductIds = new Set<string>();
+    let movedFromStoreId = '';
+    let movedToStoreId = '';
+    const result = await this.db.transaction(async (tx) => {
       const transfer = await tx.query.stockTransfers.findFirst({
         where: eq(stockTransfers.id, id),
         with: {
@@ -511,6 +526,8 @@ export class TransferService {
       });
 
       if (!transfer) throw new NotFoundException('Transfer not found');
+      movedFromStoreId = transfer.fromStoreId;
+      movedToStoreId = transfer.toStoreId;
       const elevated = ['owner', 'root', 'super_admin', 'manager'].includes((role || '').toLowerCase());
       if (!elevated && transfer.fromStoreId !== scopedStoreId && transfer.toStoreId !== scopedStoreId) {
         throw new BadRequestException('You cannot approve a transfer outside your branch');
@@ -526,6 +543,7 @@ export class TransferService {
       let totalCostValuePesewas = 0;
 
       for (const item of transfer.items) {
+        movedProductIds.add(item.productId);
         const override = itemOverrides.get(item.productId);
         const finalQty =
           override?.quantityRequested && override.quantityRequested > 0
@@ -722,6 +740,13 @@ export class TransferService {
 
       return { message: 'Transfer approved, stock moved, and accounting ledger synced' };
     });
+
+    if (movedProductIds.size > 0) {
+      await this.stockAlerts.evaluateProducts([...movedProductIds], movedFromStoreId);
+      await this.stockAlerts.evaluateProducts([...movedProductIds], movedToStoreId);
+    }
+
+    return result;
   }
 
   async rejectTransfer(id: string, data: TransferApprovalDto, userId: string, scopedStoreId: string, role: string) {

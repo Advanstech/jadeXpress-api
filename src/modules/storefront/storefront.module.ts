@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { EmailModule } from '../email/email.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { StockAlertsModule } from '../inventory/stock-alerts.module';
 import { StorefrontAuthController } from './storefront-auth.controller';
 import { StorefrontAuthService } from './storefront-auth.service';
 import { AddressesController } from './addresses.controller';
@@ -14,7 +15,7 @@ import { BranchesController } from './branches.controller';
 import { StorefrontPaymentsController } from './storefront-payments.controller';
 
 @Module({
-  imports: [AuthModule, EmailModule, PaymentsModule],
+  imports: [AuthModule, EmailModule, PaymentsModule, StockAlertsModule],
   controllers: [
     StorefrontAuthController,
     AddressesController,
