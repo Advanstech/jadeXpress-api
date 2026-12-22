@@ -23,6 +23,7 @@ import { storefrontOrderStatusEnum, storefrontPaymentStatusEnum } from './enums'
 import { customers } from './customers';
 import { products } from './inventory';
 import { stores } from './organisation';
+import { staffProfile } from './staff';
 
 // ─── Customer Address ─────────────────────────────────────────────────────────
 export const customerAddresses = pgTable(
@@ -67,6 +68,9 @@ export const storefrontOrders = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     orderNumber: varchar('order_number', { length: 40 }).notNull().unique(),
     customerId: uuid('customer_id').references(() => customers.id), // null = guest checkout
+    // Staff member signed in while placing the order. Individual (below
+    // supervisor) staff only ever see the storefront transactions they placed.
+    createdByStaffId: uuid('created_by_staff_id').references(() => staffProfile.id, { onDelete: 'set null' }),
     storeId: uuid('store_id').references(() => stores.id), // fulfilling store, assigned later
     email: varchar('email', { length: 255 }).notNull(),
 
@@ -108,6 +112,7 @@ export const storefrontOrders = pgTable(
   },
   (t) => [
     index('storefront_order_customer_idx').on(t.customerId),
+    index('storefront_order_staff_idx').on(t.createdByStaffId),
     index('storefront_order_number_idx').on(t.orderNumber),
     index('storefront_order_email_idx').on(t.email),
   ],
@@ -163,6 +168,7 @@ export const customerRefreshTokensRelations = relations(customerRefreshTokens, (
 
 export const storefrontOrdersRelations = relations(storefrontOrders, ({ one, many }) => ({
   customer: one(customers, { fields: [storefrontOrders.customerId], references: [customers.id] }),
+  createdByStaff: one(staffProfile, { fields: [storefrontOrders.createdByStaffId], references: [staffProfile.id] }),
   store: one(stores, { fields: [storefrontOrders.storeId], references: [stores.id] }),
   items: many(storefrontOrderItems),
 }));

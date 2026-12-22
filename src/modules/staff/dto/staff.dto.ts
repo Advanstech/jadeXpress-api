@@ -30,7 +30,11 @@ export const CreateStaffSchema = z.object({
   payrollEnabled: z.boolean().optional(),
 });
 
-export const UpdateStaffSchema = CreateStaffSchema.omit({ pin: true, password: true }).partial();
+export const UpdateStaffSchema = CreateStaffSchema.omit({ pin: true, password: true }).partial().extend({
+  // Allows a deactivated account to be restored without recreating its sales,
+  // shifts or audit identity. Deactivation itself uses the dedicated endpoint.
+  isActive: z.boolean().optional(),
+});
 
 export const ChangePinSchema = z.object({
   staffId: z.string().uuid(),

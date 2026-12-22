@@ -38,6 +38,9 @@ export const CreateOrderSchema = z.object({
   // Gateway that will collect the money. 'stanbic' is no longer accepted —
   // Stanbic Ghana collections run through the N-Genius rail.
   paymentGateway: z.enum(['paystack', 'momo', 'ngenius']).optional(),
+  // How the customer chose to pay. 'cash' = cash on delivery: no gateway
+  // redirect at checkout, staff record the cash when the courier collects it.
+  paymentMethod: z.enum(['card', 'momo', 'cash']).optional(),
   paymentReference: z.string().optional(),
   notes: z.string().optional(),
 });

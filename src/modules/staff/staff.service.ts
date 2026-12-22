@@ -77,10 +77,22 @@ export class StaffService {
   ) {}
 
   async list(storeId: string | undefined, query: PaginationDto) {
-    const { page, limit } = query;
+    const { page, limit, search } = query;
     const offset = (page - 1) * limit;
     // storeId undefined → network-wide (owner/manager/root); otherwise a single branch.
-    const where = storeId ? eq(staffProfile.storeId, storeId) : undefined;
+    const conditions = [
+      ...(storeId ? [eq(staffProfile.storeId, storeId)] : []),
+      ...(search?.trim()
+        ? [or(
+            ilike(staffProfile.firstName, `%${search.trim()}%`),
+            ilike(staffProfile.lastName, `%${search.trim()}%`),
+            sql`trim(concat_ws(' ', ${staffProfile.firstName}, ${staffProfile.lastName})) ILIKE ${`%${search.trim()}%`}`,
+            ilike(staffProfile.email, `%${search.trim()}%`),
+            ilike(staffProfile.phone, `%${search.trim()}%`),
+          )]
+        : []),
+    ];
+    const where = conditions.length > 0 ? and(...conditions) : undefined;
 
     const [data, [{ count }]] = await Promise.all([
       this.db.select(safeSelect).from(staffProfile).where(where)

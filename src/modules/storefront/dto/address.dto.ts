@@ -8,7 +8,7 @@ export const CreateAddressSchema = z.object({
   region: z.string().min(1).max(100),
   city: z.string().min(1).max(100),
   street: z.string().min(1),
-  digitalAddress: z.string().max(30).optional(),
+  digitalAddress: z.string().max(30).nullish(),
   isDefault: z.boolean().default(false),
 });
 

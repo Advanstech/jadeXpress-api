@@ -59,11 +59,11 @@ export class InventoryService {
 
   // ── Categories ────────────────────────────────────────────────────────────
   async getCategories() {
-    return this.db.select().from(categories).where(eq(categories.isActive, true)).orderBy(asc(categories.name)).limit(500);
+    return this.db.select().from(categories).where(eq(categories.isActive, true)).orderBy(asc(categories.sortOrder), asc(categories.name)).limit(500);
   }
 
   async getPublicCategories() {
-    return this.db.select().from(categories).where(eq(categories.isActive, true)).orderBy(asc(categories.name)).limit(500);
+    return this.db.select().from(categories).where(eq(categories.isActive, true)).orderBy(asc(categories.sortOrder), asc(categories.name)).limit(500);
   }
 
   // Minimal public store directory — used by the storefront (pickup/transfer
@@ -117,8 +117,8 @@ export class InventoryService {
       .limit(30);
   }
 
-  async getProducts(storeId: string, query: PaginationDto & { type?: string; categoryId?: string; lowStock?: boolean }) {
-    const { page, limit, search, sortBy, sortOrder, type, categoryId, lowStock } = query;
+  async getProducts(storeId: string, query: PaginationDto & { type?: string; categoryId?: string; status?: 'active' | 'inactive' | 'discontinued'; stock?: 'in_stock' | 'out_of_stock'; lowStock?: boolean }) {
+    const { page, limit, search, sortBy, sortOrder, type, categoryId, status, stock, lowStock } = query;
     const offset = (page - 1) * limit;
 
     const conditions: ReturnType<typeof eq>[] = [];
@@ -136,6 +136,7 @@ export class InventoryService {
     }
     if (type) conditions.push(eq(products.type, type as any));
     if (categoryId) conditions.push(eq(products.categoryId, categoryId));
+    if (status) conditions.push(eq(products.status, status));
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
@@ -162,6 +163,14 @@ export class InventoryService {
     const finalConditions: any[] = [...conditions];
     if (lowStock) {
       finalConditions.push(lte(stockItems.quantityOnHand, products.reorderPoint));
+    }
+    if (stock === 'in_stock') {
+      finalConditions.push(gte(stockItems.quantityOnHand, 1));
+    }
+    if (stock === 'out_of_stock') {
+      finalConditions.push(lte(stockItems.quantityOnHand, 0));
+    }
+    if (lowStock || stock) {
       countQuery$ = countQuery$.leftJoin(stockItems, and(
         eq(stockItems.productId, products.id),
         eq(stockItems.storeId, storeId),
@@ -386,6 +395,30 @@ export class InventoryService {
       .limit(1);
     if (!product) throw new NotFoundException('Product not found');
     return product;
+  }
+
+  /** Staff catalog detail: product + category + live stock in the caller's
+   *  effective branch, so the admin editor never has to stitch three requests. */
+  async getProductDetail(id: string, storeId: string) {
+    const [row] = await this.db
+      .select({ product: products, category: categories, stockItem: stockItems })
+      .from(products)
+      .leftJoin(categories, eq(products.categoryId, categories.id))
+      .leftJoin(stockItems, and(
+        eq(stockItems.productId, products.id),
+        eq(stockItems.storeId, storeId),
+      ))
+      .where(eq(products.id, id))
+      .limit(1);
+    if (!row) throw new NotFoundException('Product not found');
+    return {
+      ...row.product,
+      category: row.category?.name ?? null,
+      categoryName: row.category?.name ?? null,
+      categorySlug: row.category?.slug ?? null,
+      quantity: row.stockItem?.quantityOnHand ?? 0,
+      stockLevel: row.stockItem?.quantityOnHand ?? 0,
+    };
   }
 
   async getPublicProductById(id: string) {

@@ -32,8 +32,8 @@ export class OrdersController {
     @Body(new ZodValidationPipe(CreateOrderSchema)) dto: CreateOrderDto,
   ) {
     await this.ordersService.validateStock(dto.items);
-    const customerId = await this.tryExtractCustomerId(req.headers.authorization);
-    return this.ordersService.createOrder(customerId, dto);
+    const actor = await this.tryExtractActor(req.headers.authorization);
+    return this.ordersService.createOrder(actor.customerId, dto, actor.staffId);
   }
 
   @Public()
@@ -47,35 +47,36 @@ export class OrdersController {
   @UseGuards(CustomerAuthGuard)
   @Get('mine')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'List the current customer\'s orders' })
+  @ApiOperation({ summary: 'List the signed-in account\'s orders (customer or staff)' })
   listMine(@CurrentUser() user: JwtPayload) {
-    return this.ordersService.listByCustomer(user.sub);
+    return this.ordersService.listMine(user);
   }
 
   @Public()
   @UseGuards(CustomerAuthGuard)
   @Get('mine/:id')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Get one of the current customer\'s orders' })
+  @ApiOperation({ summary: 'Get one of the signed-in account\'s orders by id or order number' })
   getMine(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
-    return this.ordersService.getOrderForCustomer(id, user.sub);
+    return this.ordersService.getMine(id, user);
   }
 
   // ── Staff / admin ─────────────────────────────────────────────────────────
+  // Every staff role may read the transaction ledger; the service scopes the
+  // result — supervisors and above see every order, everyone else only the
+  // orders they placed themselves. This mirrors POS sales history.
   @Get()
   @ApiBearerAuth()
-  @Roles('supervisor', 'manager', 'owner')
-  @ApiOperation({ summary: 'List all storefront orders (staff)' })
-  listAll(@Query('status') status?: string) {
-    return this.ordersService.listAll(status);
+  @ApiOperation({ summary: 'List storefront transactions (role-scoped)' })
+  listAll(@CurrentUser() user: JwtPayload, @Query('status') status?: string) {
+    return this.ordersService.listAll(status, user);
   }
 
   @Get(':id')
   @ApiBearerAuth()
-  @Roles('supervisor', 'manager', 'owner')
-  @ApiOperation({ summary: 'Get any storefront order by ID (staff)' })
-  getById(@Param('id') id: string) {
-    return this.ordersService.getOrderById(id);
+  @ApiOperation({ summary: 'Get a storefront transaction by ID (role-scoped)' })
+  getById(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.ordersService.getOrderById(id, user);
   }
 
   @Put(':id/status')
@@ -87,6 +88,14 @@ export class OrdersController {
     @Body(new ZodValidationPipe(UpdateOrderStatusSchema)) dto: UpdateOrderStatusDto,
   ) {
     return this.ordersService.updateStatus(id, dto);
+  }
+
+  @Post(':id/collect-cash')
+  @ApiBearerAuth()
+  @Roles('supervisor', 'manager', 'owner')
+  @ApiOperation({ summary: 'Record cash collected on a cash-on-delivery order (staff)' })
+  collectCash(@Param('id') id: string) {
+    return this.ordersService.markCashCollected(id);
   }
 
   @Public()
@@ -116,15 +125,21 @@ export class OrdersController {
     return this.ordersService.markPaid(id, dto.reference, dto.gateway, dto.method);
   }
 
-  // Best-effort verification of an optional customer bearer token on the
-  // public checkout route so guest and signed-in checkouts share one endpoint.
-  private async tryExtractCustomerId(authHeader?: string): Promise<string | null> {
-    if (!authHeader?.startsWith('Bearer ')) return null;
+  // Best-effort verification of an optional bearer token on the public
+  // checkout route so guest, signed-in customers and signed-in staff share one
+  // endpoint. A customer token links the order to that customer; a staff token
+  // attributes it to the staff member who placed it.
+  private async tryExtractActor(
+    authHeader?: string,
+  ): Promise<{ customerId: string | null; staffId: string | null }> {
+    if (!authHeader?.startsWith('Bearer ')) return { customerId: null, staffId: null };
     try {
       const payload = await this.jwtService.verifyAsync(authHeader.slice(7));
-      return payload?.type === 'customer' ? payload.sub : null;
+      if (payload?.type === 'customer') return { customerId: payload.sub ?? null, staffId: null };
+      if (payload?.type === 'staff') return { customerId: null, staffId: payload.sub ?? null };
+      return { customerId: null, staffId: null };
     } catch {
-      return null;
+      return { customerId: null, staffId: null };
     }
   }
 }

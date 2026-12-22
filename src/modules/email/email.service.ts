@@ -110,8 +110,11 @@ export class EmailService {
   }
 
   /**
-   * Sent only after the gateway has captured the money — never at order
-   * creation, so the customer is never told an unpaid order is confirmed.
+   * Sent when the bank has confirmed an online payment, and at placement for
+   * cash-on-delivery orders (`payOnDelivery` — nothing is charged online, so
+   * the order is confirmed immediately and the money is due to the courier).
+   * Never sent for an unpaid online order, so the customer is never told an
+   * unpaid order is confirmed.
    */
   async sendOrderConfirmation(data: {
     to: string;
@@ -122,6 +125,8 @@ export class EmailService {
     totalPesewas: number;
     paidPesewas?: number;
     paymentMethod?: string;
+    /** Cash on delivery: confirmed now, paid in cash to the courier on arrival. */
+    payOnDelivery?: boolean;
     /** Absolute /track-order deep link (carries the order number + email). */
     trackUrl?: string;
     shippingAddress: { recipientName?: string; city?: string; region?: string; country?: string; street?: string };
@@ -131,16 +136,26 @@ export class EmailService {
       .map((i) => `<tr><td>${i.name}</td><td>${i.quantity}</td><td>${format(i.pricePesewas)}</td></tr>`)
       .join('');
     const paid = data.paidPesewas ?? data.totalPesewas;
+    const isCash = data.payOnDelivery === true;
     const methodLabel =
       data.paymentMethod === 'momo'
         ? 'Mobile Money'
         : data.paymentMethod === 'card'
           ? 'card'
-          : (data.paymentMethod ?? 'your payment');
+          : data.paymentMethod === 'cash'
+            ? 'cash on delivery'
+            : (data.paymentMethod ?? 'your payment');
+    const headline = isCash ? 'Order confirmed' : 'Payment received';
+    const intro = isCash
+      ? `Thank you for your order <strong>#${data.orderNumber}</strong> for ${format(data.totalPesewas)}. It is confirmed and we're preparing it for delivery. <strong>Please pay ${format(data.totalPesewas)} in cash to the courier when it arrives.</strong>`
+      : `We've received your payment of <strong>${format(paid)}</strong> by ${methodLabel} for order <strong>#${data.orderNumber}</strong>. Your order is confirmed and we're preparing it for delivery.`;
+    const totalLine = isCash
+      ? `<p><strong>Total due on delivery: ${format(data.totalPesewas)}</strong></p>`
+      : `<p><strong>Total paid: ${format(data.totalPesewas)}</strong></p>`;
     const html = `
-      <h1>Payment received</h1>
+      <h1>${headline}</h1>
       <p>Hi ${data.shippingAddress.recipientName ?? 'Customer'},</p>
-      <p>We've received your payment of <strong>${format(paid)}</strong> by ${methodLabel} for order <strong>#${data.orderNumber}</strong>. Your order is confirmed and we're preparing it for delivery.</p>
+      <p>${intro}</p>
       <h2>Order summary</h2>
       <table border="1" cellpadding="8" style="border-collapse:collapse;">
         <tr><th>Item</th><th>Qty</th><th>Price</th></tr>
@@ -148,7 +163,7 @@ export class EmailService {
       </table>
       <p>Subtotal: ${format(data.subtotalPesewas)}</p>
       <p>Shipping: ${format(data.shippingFeePesewas)}</p>
-      <p><strong>Total paid: ${format(data.totalPesewas)}</strong></p>
+      ${totalLine}
       <h2>Delivering to</h2>
       <p>${data.shippingAddress.recipientName ?? ''}<br/>${data.shippingAddress.street ?? ''}<br/>${data.shippingAddress.city ?? ''}, ${data.shippingAddress.region ?? ''}<br/>${data.shippingAddress.country ?? ''}</p>
       <p>Need to change the delivery details? Reply to this email with your order number.</p>
@@ -156,7 +171,9 @@ export class EmailService {
     `;
     return this.sendEmail({
       to: data.to,
-      subject: `JadeXpress — payment received for order #${data.orderNumber}`,
+      subject: isCash
+        ? `JadeXpress — order #${data.orderNumber} confirmed (cash on delivery)`
+        : `JadeXpress — payment received for order #${data.orderNumber}`,
       html,
     });
   }

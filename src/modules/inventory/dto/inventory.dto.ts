@@ -35,7 +35,20 @@ export const CreateProductSchema = z.object({
   isBestseller: z.boolean().optional(),
 });
 
-export const UpdateProductSchema = CreateProductSchema.partial();
+// Updates also cover the storefront-only columns. Keeping these out of the
+// create contract avoids forcing POS/invoice product creation to supply them,
+// while still allowing the admin catalog editor to change them (previously
+// Zod silently stripped status, brand, descriptions and images on update).
+export const UpdateProductSchema = CreateProductSchema.partial().extend({
+  brand: z.string().max(150).optional().nullable(),
+  status: z.enum(['active', 'inactive', 'discontinued']).optional(),
+  shortDescription: z.string().max(500).optional().nullable(),
+  images: z.array(z.string()).optional(),
+  ingredients: z.string().optional().nullable(),
+  usageInstructions: z.string().optional().nullable(),
+  benefits: z.array(z.string()).optional(),
+  compareAtPricePesewas: z.number().int().min(0).optional().nullable(),
+});
 
 export const StockAdjustmentSchema = z.object({
   productId: z.string().uuid(),

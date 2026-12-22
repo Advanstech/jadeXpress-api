@@ -19,6 +19,8 @@ import { z } from 'zod';
 const ProductQuerySchema = PaginationSchema.extend({
   type: z.string().optional(),
   categoryId: z.string().uuid().optional(),
+  status: z.enum(['active', 'inactive', 'discontinued']).optional(),
+  stock: z.enum(['in_stock', 'out_of_stock']).optional(),
   lowStock: z.coerce.boolean().optional(),
 });
 
@@ -72,8 +74,8 @@ export class InventoryController {
 
   @Get('products/:id')
   @ApiOperation({ summary: 'Get product by ID' })
-  getProductById(@Param('id') id: string) {
-    return this.inventoryService.getProductById(id);
+  getProductById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.inventoryService.getProductDetail(id, user.storeId);
   }
 
   @Post('products')

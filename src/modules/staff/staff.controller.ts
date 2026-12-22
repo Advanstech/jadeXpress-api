@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { StaffService } from './staff.service';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
@@ -28,6 +28,25 @@ const staffScope = (user: JwtPayload): string | undefined =>
 @Controller('staff')
 export class StaffController {
   constructor(private readonly staffService: StaffService) {}
+
+  private assertStaffManager(user: JwtPayload) {
+    if (!['manager', 'owner', 'root', 'super_admin'].includes(user.role?.toLowerCase())) {
+      throw new ForbiddenException('Only an owner or manager can change staff access');
+    }
+  }
+
+  private async assertStaffMutation(user: JwtPayload, id: string, nextRole?: string) {
+    this.assertStaffManager(user);
+    const target = await this.staffService.getById(id, staffScope(user));
+    const actorRole = user.role.toLowerCase();
+    if (!['root', 'super_admin'].includes(actorRole) && ['owner', 'root', 'super_admin'].includes(target.role.toLowerCase())) {
+      throw new ForbiddenException('Owner and system administrator access can only be changed by a system administrator');
+    }
+    if (nextRole === 'owner' && !['owner', 'root', 'super_admin'].includes(actorRole)) {
+      throw new ForbiddenException('Only an owner or system administrator can assign the owner role');
+    }
+    return target;
+  }
 
   @Get()
   @Roles('manager', 'owner', 'supervisor', 'pharmacist', 'stock_officer')
@@ -84,6 +103,10 @@ export class StaffController {
     @Body(new ZodValidationPipe(CreateStaffSchema)) dto: CreateStaffDto,
     @CurrentUser() user: JwtPayload,
   ) {
+    this.assertStaffManager(user);
+    if (dto.role === 'owner' && !['owner', 'root', 'super_admin'].includes(user.role.toLowerCase())) {
+      throw new ForbiddenException('Only an owner or system administrator can assign the owner role');
+    }
     // Branch assignment: owner / manager / root may onboard staff into any
     // active branch; every other role can only onboard into their own branch.
     if (!isCrossBranchRole(user.role) || !dto.storeId) {
@@ -102,6 +125,13 @@ export class StaffController {
     @Body(new ZodValidationPipe(UpdateStaffSchema)) dto: UpdateStaffDto,
     @CurrentUser() user: JwtPayload,
   ) {
+    const target = await this.assertStaffMutation(user, id, dto.role);
+    if (id === user.sub && dto.isActive === false) {
+      throw new BadRequestException('You cannot deactivate your own signed-in account');
+    }
+    if (id === user.sub && dto.role && dto.role !== target.role) {
+      throw new BadRequestException('You cannot change the role of your own signed-in account');
+    }
     // Only owner / manager / root may re-assign a staff member to another branch.
     if (dto.storeId) {
       if (isCrossBranchRole(user.role)) {
@@ -116,28 +146,35 @@ export class StaffController {
   @Patch(':id/deactivate')
   @Roles('manager', 'owner')
   @ApiOperation({ summary: 'Deactivate staff account' })
-  deactivate(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  async deactivate(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    await this.assertStaffMutation(user, id);
+    if (id === user.sub) {
+      throw new BadRequestException('You cannot deactivate your own signed-in account');
+    }
     return this.staffService.deactivate(id, staffScope(user));
   }
 
   @Delete(':id')
   @Roles('owner')
   @ApiOperation({ summary: 'Delete staff account' })
-  delete(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  async delete(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    await this.assertStaffMutation(user, id);
     return this.staffService.delete(id, user.sub, staffScope(user));
   }
 
   @Put(':id/temporary-pin')
   @Roles('manager', 'owner')
   @ApiOperation({ summary: 'Generate a temporary PIN for a staff member' })
-  generateTemporaryPin(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  async generateTemporaryPin(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    await this.assertStaffMutation(user, id);
     return this.staffService.generateTemporaryPin(id, staffScope(user));
   }
 
   @Post(':id/resend-credentials')
   @Roles('manager', 'owner')
   @ApiOperation({ summary: 'Resend login credentials (new temp PIN) to staff email' })
-  resendCredentials(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  async resendCredentials(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    await this.assertStaffMutation(user, id);
     return this.staffService.resendCredentials(id, staffScope(user));
   }
 

@@ -1,6 +1,6 @@
 import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { eq, and, desc, inArray, gte, ne, sql } from 'drizzle-orm';
+import { eq, and, or, desc, inArray, gte, ne, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import {
   storefrontOrders,
@@ -11,13 +11,23 @@ import {
   stockMovements,
   ledgerEntries,
   organisation,
+  staffProfile,
 } from '../../database/schema';
 import type { CreateOrderDto, UpdateOrderStatusDto } from './dto/order.dto';
 import { resolveStorefrontStoreId } from '../../common/utils/storefront-store';
+import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import { EmailService } from '../email/email.service';
 import { PaymentsService } from '../payments/payments.service';
 import { NgeniusService } from '../payments/ngenius.service';
 import { PaymentIntentsService } from '../payments/payment-intents.service';
+
+/** The claims needed to scope storefront orders for a customer or staff token. */
+export interface OrderViewer {
+  sub: string;
+  role?: string | null;
+  /** Storefront JWT audience: `customer` or `staff`. */
+  type?: string | null;
+}
 
 @Injectable()
 export class OrdersService implements OnModuleInit {
@@ -81,7 +91,7 @@ export class OrdersService implements OnModuleInit {
     return `${base}?order=${encodeURIComponent(orderNumber)}&email=${encodeURIComponent(email)}`;
   }
 
-  async createOrder(customerId: string | null, dto: CreateOrderDto) {
+  async createOrder(customerId: string | null, dto: CreateOrderDto, staffId?: string | null) {
     const storeId = await this.resolveFulfilmentStoreId();
     const orderNumber = this.generateOrderNumber();
     const now = new Date().toISOString();
@@ -146,22 +156,38 @@ export class OrdersService implements OnModuleInit {
 
       const subtotalPesewas = resolvedItems.reduce((sum, i) => sum + i.price * i.quantity, 0);
       const totalPesewas = subtotalPesewas + dto.shippingFeePesewas;
+      const isCash = dto.paymentMethod === 'cash';
+      const timeline = isCash
+        ? [
+            { status: 'pending', note: 'Order placed', createdAt: now },
+            {
+              status: 'processing',
+              note: 'Cash on delivery — pay the courier when your order arrives',
+              createdAt: now,
+            },
+          ]
+        : [{ status: 'pending', note: 'Order placed', createdAt: now }];
 
       const [order] = await tx
         .insert(storefrontOrders)
         .values({
           orderNumber,
           customerId: customerId ?? undefined,
+          createdByStaffId: staffId ?? undefined,
           storeId,
           email: dto.email.toLowerCase(),
           subtotalPesewas,
           shippingFeePesewas: dto.shippingFeePesewas,
           totalPesewas,
           shippingAddress: dto.shippingAddress,
-          paymentGateway: dto.paymentGateway,
+          paymentGateway: isCash ? null : dto.paymentGateway,
+          paymentMethod: dto.paymentMethod,
           paymentReference: dto.paymentReference,
           notes: dto.notes,
-          timeline: [{ status: 'pending', note: 'Order placed', createdAt: now }],
+          // A cash-on-delivery order is confirmed at placement — there is no
+          // payment step to wait for, only the cash to collect on arrival.
+          status: isCash ? 'processing' : 'pending',
+          timeline,
         })
         .returning();
 
@@ -237,15 +263,40 @@ export class OrdersService implements OnModuleInit {
       return order;
     });
 
-    // No email here on purpose. An order only counts as confirmed once the
-    // money has actually arrived, so the confirmation is sent from markPaid
+    // No email here for online orders: an order only counts as confirmed once
+    // the money has actually arrived, so the confirmation is sent from markPaid
     // (return-page poll, gateway webhook or the intents sweeper). markPaid is
     // conditional + idempotent, so it fires exactly once per order.
+    //
+    // Cash on delivery is the exception: nothing is charged online, so the
+    // order is confirmed now and the customer gets the pay-on-delivery note
+    // straight away. The later "cash collected" flip does not email again.
+    if (dto.paymentMethod === 'cash') {
+      const full = await this.getOrderById(order.id);
+      this.email
+        .sendOrderConfirmation({
+          to: full.email,
+          orderNumber: full.orderNumber,
+          items: full.items.map((i) => ({
+            name: i.name,
+            quantity: i.quantity,
+            pricePesewas: i.pricePesewas,
+          })),
+          subtotalPesewas: full.subtotalPesewas,
+          shippingFeePesewas: full.shippingFeePesewas,
+          totalPesewas: full.totalPesewas,
+          payOnDelivery: true,
+          paymentMethod: 'cash',
+          trackUrl: this.trackUrl(full.orderNumber, full.email),
+          shippingAddress: (full.shippingAddress ?? {}) as any,
+        })
+        .catch((err) => console.error('Failed to send cash order confirmation email', err));
+      return full;
+    }
     return this.getOrderById(order.id);
   }
 
   async markPaid(orderId: string, reference: string, gateway: string, method?: string) {
-    const now = new Date().toISOString();
     const [order] = await this.db
       .select()
       .from(storefrontOrders)
@@ -290,9 +341,63 @@ export class OrdersService implements OnModuleInit {
       }
     }
 
+    return this.finalizePaid(order, {
+      reference,
+      gateway,
+      method,
+      note: 'Payment confirmed',
+      // Only the caller that actually flips the order to paid sends the email —
+      // a replayed webhook or a second poll sees `updated === null` and stays quiet.
+      sendConfirmation: true,
+    });
+  }
+
+  /**
+   * Staff records the cash collected on a cash-on-delivery order. Only a cash
+   * order can use this path — gateway orders are confirmed by the bank, never
+   * by a button — and the same conditional update keeps it idempotent.
+   */
+  async markCashCollected(orderId: string) {
+    const [order] = await this.db
+      .select()
+      .from(storefrontOrders)
+      .where(eq(storefrontOrders.id, orderId))
+      .limit(1);
+    if (!order) throw new NotFoundException('Order not found');
+    if (order.paymentMethod !== 'cash') {
+      throw new BadRequestException('This order is not a cash-on-delivery order');
+    }
+    if (order.status === 'cancelled') {
+      throw new BadRequestException('Cancelled orders cannot be marked as paid');
+    }
+    if (order.paymentStatus === 'paid') return this.getOrderById(orderId);
+
+    return this.finalizePaid(order, {
+      reference: `CASH-${order.orderNumber}`,
+      gateway: 'cash',
+      method: 'cash',
+      note: 'Cash payment collected',
+      // The customer already received the pay-on-delivery confirmation when
+      // the order was placed — collecting the cash does not email again.
+      sendConfirmation: false,
+    });
+  }
+
+  private async finalizePaid(
+    order: typeof storefrontOrders.$inferSelect,
+    opts: {
+      reference: string;
+      gateway: string;
+      method?: string;
+      note: string;
+      sendConfirmation: boolean;
+    },
+  ) {
+    const now = new Date().toISOString();
+    const orderId = order.id;
     const timeline = [
       ...(order.timeline ?? []),
-      { status: 'processing', note: 'Payment confirmed', createdAt: now },
+      { status: 'processing', note: opts.note, createdAt: now },
     ];
 
     const updated = await this.db.transaction(async (tx) => {
@@ -302,9 +407,9 @@ export class OrdersService implements OnModuleInit {
         .update(storefrontOrders)
         .set({
           paymentStatus: 'paid',
-          paymentReference: reference,
-          paymentGateway: gateway,
-          paymentMethod: method,
+          paymentReference: opts.reference,
+          paymentGateway: opts.gateway,
+          paymentMethod: opts.method,
           status: 'processing',
           timeline,
           updatedAt: new Date(),
@@ -342,9 +447,7 @@ export class OrdersService implements OnModuleInit {
       return row;
     });
 
-    // Only the caller that actually flipped the order to paid sends the email —
-    // a replayed webhook or a second poll sees `updated === null` and stays quiet.
-    if (updated) {
+    if (updated && opts.sendConfirmation) {
       const full = await this.getOrderById(orderId);
       this.email
         .sendOrderConfirmation({
@@ -359,7 +462,7 @@ export class OrdersService implements OnModuleInit {
           shippingFeePesewas: full.shippingFeePesewas,
           totalPesewas: full.totalPesewas,
           paidPesewas: full.totalPesewas,
-          paymentMethod: method,
+          paymentMethod: opts.method,
           trackUrl: this.trackUrl(full.orderNumber, full.email),
           shippingAddress: (full.shippingAddress ?? {}) as any,
         })
@@ -480,19 +583,99 @@ export class OrdersService implements OnModuleInit {
     };
   }
 
-  async listByCustomer(customerId: string) {
-    return this.db
-      .select()
-      .from(storefrontOrders)
-      .where(eq(storefrontOrders.customerId, customerId))
-      .orderBy(desc(storefrontOrders.createdAt));
+  /**
+   * Scope for "my orders" on the account pages. Customers read the orders
+   * linked to their customer id; staff read the orders they placed or that
+   * were checked out with their staff email (staff sign in with the same
+   * address they shop with, so their customer-era and pre-attribution orders
+   * stay visible instead of showing an empty account).
+   */
+  private async mineScope(viewer: OrderViewer) {
+    if (viewer.type === 'customer') {
+      return eq(storefrontOrders.customerId, viewer.sub);
+    }
+    return this.ownershipScope(viewer);
   }
 
-  async getOrderById(id: string) {
+  private async attachItems<T extends { id: string }>(rows: T[]) {
+    if (rows.length === 0) return rows.map((row) => ({ ...row, items: [] }));
+    const items = await this.db
+      .select()
+      .from(storefrontOrderItems)
+      .where(inArray(storefrontOrderItems.orderId, rows.map((r) => r.id)));
+    const byOrder = new Map<string, typeof items>();
+    for (const item of items) {
+      const list = byOrder.get(item.orderId) ?? [];
+      list.push(item);
+      byOrder.set(item.orderId, list);
+    }
+    return rows.map((row) => ({ ...row, items: byOrder.get(row.id) ?? [] }));
+  }
+
+  async listMine(viewer: OrderViewer) {
+    const scope = await this.mineScope(viewer);
+    const rows = await this.db
+      .select()
+      .from(storefrontOrders)
+      .where(scope)
+      .orderBy(desc(storefrontOrders.createdAt));
+    return this.attachItems(rows);
+  }
+
+  /** One order from the signed-in account — accepts either its id or its order number. */
+  async getMine(identifier: string, viewer: OrderViewer) {
+    const looksLikeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
+    const match = looksLikeUuid
+      ? or(eq(storefrontOrders.id, identifier), eq(storefrontOrders.orderNumber, identifier))
+      : eq(storefrontOrders.orderNumber, identifier);
+    const scope = await this.mineScope(viewer);
     const [order] = await this.db
       .select()
       .from(storefrontOrders)
-      .where(eq(storefrontOrders.id, id))
+      .where(and(match, scope))
+      .limit(1);
+    if (!order) throw new NotFoundException('Order not found');
+
+    const items = await this.db
+      .select()
+      .from(storefrontOrderItems)
+      .where(eq(storefrontOrderItems.orderId, order.id));
+
+    return { ...order, items };
+  }
+
+  /**
+   * Supervisors and above see every storefront transaction; individual staff
+   * only ever read the orders they placed (attributed staff id, or their own
+   * staff email for orders checked out before attribution existed).
+   */
+  private canViewAllTransactions(viewer?: OrderViewer): boolean {
+    if (!viewer) return true;
+    const role = (viewer.role ?? '').toLowerCase();
+    return canViewAllStaffWork(role) || role === 'admin';
+  }
+
+  private async ownershipScope(viewer: OrderViewer) {
+    const [staff] = await this.db
+      .select({ email: staffProfile.email })
+      .from(staffProfile)
+      .where(eq(staffProfile.id, viewer.sub))
+      .limit(1);
+    const email = staff?.email?.trim().toLowerCase();
+    const byStaff = eq(storefrontOrders.createdByStaffId, viewer.sub);
+    if (!email) return byStaff;
+    return or(byStaff, sql`lower(${storefrontOrders.email}) = ${email}`)!;
+  }
+
+  async getOrderById(id: string, viewer?: OrderViewer) {
+    const scope =
+      viewer && !this.canViewAllTransactions(viewer)
+        ? await this.ownershipScope(viewer)
+        : undefined;
+    const [order] = await this.db
+      .select()
+      .from(storefrontOrders)
+      .where(and(eq(storefrontOrders.id, id), scope))
       .limit(1);
     if (!order) throw new NotFoundException('Order not found');
 
@@ -502,12 +685,6 @@ export class OrdersService implements OnModuleInit {
       .where(eq(storefrontOrderItems.orderId, id));
 
     return { ...order, items };
-  }
-
-  async getOrderForCustomer(id: string, customerId: string) {
-    const order = await this.getOrderById(id);
-    if (order.customerId !== customerId) throw new NotFoundException('Order not found');
-    return order;
   }
 
   async trackOrder(orderNumber: string, email: string) {
@@ -705,12 +882,20 @@ export class OrdersService implements OnModuleInit {
     }
   }
 
-  async listAll(status?: string) {
-    const rows = status
+  async listAll(status?: string, viewer?: OrderViewer) {
+    const scope =
+      viewer && !this.canViewAllTransactions(viewer)
+        ? await this.ownershipScope(viewer)
+        : undefined;
+    const where = and(
+      status ? eq(storefrontOrders.status, status as any) : undefined,
+      scope,
+    );
+    const rows = where
       ? await this.db
           .select()
           .from(storefrontOrders)
-          .where(eq(storefrontOrders.status, status as any))
+          .where(where)
           .orderBy(desc(storefrontOrders.createdAt))
       : await this.db.select().from(storefrontOrders).orderBy(desc(storefrontOrders.createdAt));
 
