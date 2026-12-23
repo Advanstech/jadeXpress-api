@@ -64,7 +64,13 @@ export class SuppliersService {
   async getById(id: string) {
     const [supplier] = await this.db.select().from(suppliers).where(eq(suppliers.id, id)).limit(1);
     if (!supplier) throw new NotFoundException('Supplier not found');
-    return supplier;
+    // Outstanding payable across every PO — the detail sheet's lists are
+    // paginated, so summing loaded rows would understate the figure.
+    const [{ total }] = await this.db
+      .select({ total: sql<number>`coalesce(sum(${purchaseOrders.balancePesewas}), 0)` })
+      .from(purchaseOrders)
+      .where(eq(purchaseOrders.supplierId, id));
+    return { ...supplier, outstandingPesewas: Number(total) };
   }
 
   async delete(id: string) {
