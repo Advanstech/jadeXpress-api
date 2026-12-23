@@ -1,5 +1,6 @@
 import { Injectable, Inject, NotFoundException, ConflictException, BadRequestException, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { eq, and, gte, lte, lt, desc, sql, inArray } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { DRIZZLE, DrizzleDB } from '../../database/database.module';
 import { eodRecords, eodShifts, sales, refundRequests, expenses, auditLogs, staffProfile } from '../../database/schema';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
@@ -290,6 +291,22 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
     return updated;
   }
 
+  /** Minimal staff card echoed on approval/rejection responses and events. */
+  private async staffBrief(staffId?: string | null) {
+    if (!staffId) return null;
+    const [staff] = await this.db
+      .select({
+        id: staffProfile.id,
+        firstName: staffProfile.firstName,
+        lastName: staffProfile.lastName,
+        role: staffProfile.role,
+      })
+      .from(staffProfile)
+      .where(eq(staffProfile.id, staffId))
+      .limit(1);
+    return staff ?? null;
+  }
+
   async approveEod(id: string, approvedById: string, storeId: string) {
     const [eod] = await this.db
       .select()
@@ -302,24 +319,53 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('EOD is not awaiting approval');
     }
 
+    const approvedAt = new Date();
     const [updated] = await this.db
       .update(eodRecords)
       .set({
         status: 'completed',
         approvedById,
-        approvedAt: new Date(),
-        updatedAt: new Date(),
+        approvedAt,
+        updatedAt: approvedAt,
       })
       .where(eq(eodRecords.id, id))
       .returning();
+
+    // The mobile sheet tells the approver this decision is written to the
+    // audit log — unlike rejectEod, approval used to leave no trail beyond
+    // the row's approved_by_id/approved_at. Record the figures as they stood
+    // at sign-off so a later reopen cannot rewrite what was approved.
+    await this.db.insert(auditLogs).values({
+      staffId: approvedById,
+      storeId: eod.storeId,
+      action: 'EOD_APPROVED',
+      entityType: 'eod_record',
+      entityId: eod.id,
+      newData: {
+        businessDate: eod.businessDate,
+        status: 'completed',
+        systemTotalPesewas: eod.systemTotal,
+        systemSaleCount: eod.systemSaleCount,
+        physicalCashCountPesewas: eod.physicalCashCount,
+        cashVariancePesewas: eod.cashVariance,
+        momoVariancePesewas: eod.momoVariance,
+        terminalVariancePesewas: eod.terminalVariance,
+        autoClosed: eod.varianceNotes?.toLowerCase().startsWith('auto-closed') ?? false,
+      },
+    });
+
+    const approver = await this.staffBrief(approvedById);
 
     this.realtime.broadcastToStore(eod.storeId, 'eod:approved', {
       eodId: updated.id,
       businessDate: eod.businessDate,
       status: updated.status,
+      approvedById,
+      approvedBy: approver,
+      approvedAt: approvedAt.toISOString(),
     });
 
-    return updated;
+    return { ...updated, approvedBy: approver };
   }
 
   async rejectEod(id: string, rejectedById: string, storeId: string, reason?: string) {
@@ -334,13 +380,14 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('EOD is not awaiting approval');
     }
 
+    const rejectedAt = new Date();
     const [updated] = await this.db
       .update(eodRecords)
       .set({
         status: 'rejected',
         // Do NOT write the rejecter into approvedById/approvedAt — the audit
         // log records who rejected it.
-        updatedAt: new Date(),
+        updatedAt: rejectedAt,
       })
       .where(eq(eodRecords.id, id))
       .returning();
@@ -359,13 +406,24 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
+    const rejecter = await this.staffBrief(rejectedById);
+
     this.realtime.broadcastToStore(eod.storeId, 'eod:rejected', {
       eodId: updated.id,
       businessDate: eod.businessDate,
       status: updated.status,
+      rejectedById,
+      rejectedBy: rejecter,
+      rejectedAt: rejectedAt.toISOString(),
+      reason: reason ?? null,
     });
 
-    return updated;
+    return {
+      ...updated,
+      rejectedBy: rejecter,
+      rejectedAt: rejectedAt.toISOString(),
+      rejectionReason: reason ?? null,
+    };
   }
 
   async getByDate(storeId: string, date: string) {
@@ -787,6 +845,8 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
     if (query.businessDate) conditions.push(eq(eodShifts.businessDate, query.businessDate));
 
     const where = and(...conditions);
+    const closer = alias(staffProfile, 'shift_closer');
+    const approver = alias(staffProfile, 'shift_approver');
     const [data, [{ count }]] = await Promise.all([
       this.db
         .select({
@@ -794,9 +854,17 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
           staffFirstName: staffProfile.firstName,
           staffLastName: staffProfile.lastName,
           staffRole: staffProfile.role,
+          closedByFirstName: closer.firstName,
+          closedByLastName: closer.lastName,
+          closedByRole: closer.role,
+          approvedByFirstName: approver.firstName,
+          approvedByLastName: approver.lastName,
+          approvedByRole: approver.role,
         })
         .from(eodShifts)
         .leftJoin(staffProfile, eq(eodShifts.staffId, staffProfile.id))
+        .leftJoin(closer, eq(eodShifts.closedById, closer.id))
+        .leftJoin(approver, eq(eodShifts.approvedById, approver.id))
         .where(where)
         .orderBy(desc(eodShifts.businessDate), desc(eodShifts.openedAt))
         .limit(limit)
@@ -808,6 +876,12 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       ...r.shift,
       staff: r.staffFirstName
         ? { firstName: r.staffFirstName, lastName: r.staffLastName, role: r.staffRole }
+        : null,
+      closedBy: r.closedByFirstName
+        ? { firstName: r.closedByFirstName, lastName: r.closedByLastName, role: r.closedByRole }
+        : null,
+      approvedBy: r.approvedByFirstName
+        ? { firstName: r.approvedByFirstName, lastName: r.approvedByLastName, role: r.approvedByRole }
         : null,
     }));
     return paginate(mapped, Number(count), page, limit);
@@ -866,18 +940,40 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Shift is not awaiting approval');
     }
 
+    const approvedAt = new Date();
     const [updated] = await this.db
       .update(eodShifts)
-      .set({ status: 'completed', approvedById, approvedAt: new Date(), updatedAt: new Date() })
+      .set({ status: 'completed', approvedById, approvedAt, updatedAt: approvedAt })
       .where(eq(eodShifts.id, id))
       .returning();
+
+    await this.db.insert(auditLogs).values({
+      staffId: approvedById,
+      storeId,
+      action: 'EOD_SHIFT_APPROVED',
+      entityType: 'eod_shift',
+      entityId: id,
+      newData: {
+        staffId: shift.staffId,
+        businessDate: shift.businessDate,
+        systemTotalPesewas: shift.systemTotal,
+        physicalCashCountPesewas: shift.physicalCashCount,
+        cashVariancePesewas: shift.cashVariance,
+        momoVariancePesewas: shift.momoVariance,
+      },
+    });
+
+    const approver = await this.staffBrief(approvedById);
 
     this.realtime.broadcastToStore(storeId, 'eod_shift:approved', {
       shiftId: id,
       staffId: shift.staffId,
       businessDate: shift.businessDate,
+      approvedById,
+      approvedBy: approver,
+      approvedAt: approvedAt.toISOString(),
     });
-    return updated;
+    return { ...updated, approvedBy: approver };
   }
 
   async rejectShift(id: string, rejectedById: string, storeId: string, reason?: string) {
@@ -891,9 +987,10 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Shift is not awaiting approval');
     }
 
+    const rejectedAt = new Date();
     const [updated] = await this.db
       .update(eodShifts)
-      .set({ status: 'rejected', updatedAt: new Date() })
+      .set({ status: 'rejected', updatedAt: rejectedAt })
       .where(eq(eodShifts.id, id))
       .returning();
 
@@ -912,11 +1009,22 @@ export class EodService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
+    const rejecter = await this.staffBrief(rejectedById);
+
     this.realtime.broadcastToStore(storeId, 'eod_shift:rejected', {
       shiftId: id,
       staffId: shift.staffId,
       businessDate: shift.businessDate,
+      rejectedById,
+      rejectedBy: rejecter,
+      rejectedAt: rejectedAt.toISOString(),
+      reason: reason ?? null,
     });
-    return updated;
+    return {
+      ...updated,
+      rejectedBy: rejecter,
+      rejectedAt: rejectedAt.toISOString(),
+      rejectionReason: reason ?? null,
+    };
   }
 }

@@ -7,6 +7,31 @@ import { canViewAllStaffWork } from '../../common/utils/branch-scope';
 import { STAFF_BRIEF_COLUMNS } from '../../common/utils/staff-projection';
 import type { CreateExpenseCategoryDto, CreateExpenseDto, UpdateExpenseDto } from './dto/expenses.dto';
 
+/**
+ * One row per category name. The picker loads org-wide defaults plus the
+ * caller's branch rows, so a branch category with the same name as a default
+ * must replace the default rather than appear beside it (the seed used to
+ * insert the 10 defaults again on every run; migration 0023 added unique
+ * indexes, this keeps any legacy rows from ever doubling in the UI).
+ */
+export function collapseCategoryDuplicates<
+  T extends { id: string; name: string; storeId?: string | null },
+>(rows: T[], storeId?: string): T[] {
+  const byKey = new Map<string, T>();
+  for (const row of rows) {
+    const key = row.name.trim().toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, row);
+      continue;
+    }
+    const rowIsLocal = !!storeId && row.storeId === storeId;
+    const existingIsLocal = !!storeId && existing.storeId === storeId;
+    if (rowIsLocal && !existingIsLocal) byKey.set(key, row);
+  }
+  return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 @Injectable()
 export class ExpensesService {
   constructor(@Inject(DRIZZLE) private readonly db: DrizzleDB) {}
@@ -15,12 +40,45 @@ export class ExpensesService {
     const where = storeId
       ? or(eq(expenseCategories.storeId, storeId), isNull(expenseCategories.storeId))
       : isNull(expenseCategories.storeId);
-    return this.db.select().from(expenseCategories).where(where).orderBy(expenseCategories.name);
+    const rows = await this.db
+      .select()
+      .from(expenseCategories)
+      .where(where)
+      .orderBy(expenseCategories.name, expenseCategories.createdAt);
+    return collapseCategoryDuplicates(rows, storeId);
   }
 
   async createCategory(dto: CreateExpenseCategoryDto) {
-    const [cat] = await this.db.insert(expenseCategories).values(dto).returning();
-    return cat;
+    const name = dto.name.trim();
+    const nameMatch = sql`lower(btrim(${expenseCategories.name})) = ${name.toLowerCase()}`;
+    const scope = dto.storeId
+      ? and(eq(expenseCategories.storeId, dto.storeId), nameMatch)
+      : and(isNull(expenseCategories.storeId), nameMatch);
+    // Idempotent: a second "create" for a name that already exists in the same
+    // scope returns that row instead of tripping the 0023 unique index.
+    const [existing] = await this.db
+      .select()
+      .from(expenseCategories)
+      .where(scope)
+      .limit(1);
+    if (existing) return existing;
+    try {
+      const [cat] = await this.db
+        .insert(expenseCategories)
+        .values({ ...dto, name })
+        .returning();
+      return cat;
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        const [raced] = await this.db
+          .select()
+          .from(expenseCategories)
+          .where(scope)
+          .limit(1);
+        if (raced) return raced;
+      }
+      throw err;
+    }
   }
 
   async list(

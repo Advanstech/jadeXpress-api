@@ -635,6 +635,29 @@ export class InventoryService {
       }
     }
 
+    // The mobile app updates only `imageUrl`; the storefront prefers the
+    // gallery `images` array. Promote a changed primary photo to the front
+    // (exactly like the storefront admin does) without touching the order on
+    // an unrelated edit that simply echoes the current imageUrl back.
+    if (
+      typeof setValues.imageUrl === 'string' &&
+      setValues.imageUrl.length > 0 &&
+      dto.images === undefined
+    ) {
+      const [currentImages] = await this.db
+        .select({ imageUrl: products.imageUrl, images: products.images })
+        .from(products)
+        .where(eq(products.id, id))
+        .limit(1);
+      if (currentImages && currentImages.imageUrl !== setValues.imageUrl) {
+        const previous = Array.isArray(currentImages.images) ? currentImages.images : [];
+        setValues.images = [
+          setValues.imageUrl,
+          ...previous.filter((image) => image !== setValues.imageUrl),
+        ];
+      }
+    }
+
     let product: typeof products.$inferSelect | undefined;
     try {
       [product] = await this.db

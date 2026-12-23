@@ -342,6 +342,27 @@ export class AuthService {
     return this.issueTokens(staff, replacement);
   }
 
+  // ── Current account ───────────────────────────────────────────────────────
+
+  /** Live account record for the signed-in staff member. */
+  async me(staffId: string) {
+    const [staff] = await this.db
+      .select({
+        id: staffProfile.id,
+        firstName: staffProfile.firstName,
+        lastName: staffProfile.lastName,
+        role: staffProfile.role,
+        storeId: staffProfile.storeId,
+        avatarUrl: staffProfile.avatarUrl,
+        isActive: staffProfile.isActive,
+      })
+      .from(staffProfile)
+      .where(eq(staffProfile.id, staffId))
+      .limit(1);
+    if (!staff) throw new NotFoundException('Staff member not found');
+    return staff;
+  }
+
   // ── Sessions (one per device) ─────────────────────────────────────────────
 
   /** Live sessions for this staff member, one row per device family. */
@@ -742,6 +763,7 @@ export class AuthService {
         role: staff.role,
         storeId: staff.storeId,
         avatarUrl: staff.avatarUrl,
+        isActive: staff.isActive,
         pinLength: staff.pinLength,
         requiresPinChange: staff.requiresPinChange,
         requiresPasswordChange: staff.requiresPasswordChange,

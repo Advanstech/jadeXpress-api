@@ -72,6 +72,9 @@ const expCats = [
 ];
 
 for (const cat of expCats) {
+  // ON CONFLICT DO NOTHING relies on the partial unique indexes added in
+  // drizzle/migrations/0023_expense_category_dedupe.sql — without them this
+  // appended a fresh 10-row set on every seed run (50 rows by Dec 2026).
   await sql`
     INSERT INTO expense_categories (name, system_code, is_active)
     VALUES (${cat.name}, ${cat.system_code}, true)

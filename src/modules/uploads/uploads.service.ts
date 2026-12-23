@@ -11,6 +11,7 @@ interface CutoutMetaSource {
   fragments: number;
   width: number;
   height: number;
+  buffer: Buffer;
 }
 
 /** What the client needs to know about a processed pack shot. */
@@ -22,6 +23,9 @@ function cutoutMeta(cutout: CutoutMetaSource) {
     fragments: cutout.fragments,
     width: cutout.width,
     height: cutout.height,
+    // Real size of the PNG that was stored — the app shows it beside the
+    // review so a heavy shot can be retaken before it is saved to the product.
+    kb: Math.max(1, Math.round(cutout.buffer.length / 1024)),
   };
 }
 
@@ -69,6 +73,7 @@ export class UploadsService {
     fragments: number;
     width: number;
     height: number;
+    kb: number;
   }> {
     const { mimeType, base64 } = this.decode(base64OrDataUrl);
     if (!mimeType.startsWith('image/')) {

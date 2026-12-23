@@ -44,6 +44,12 @@ type CapturedHandler = (intent: PaymentIntentRow) => Promise<void>;
 
 const OPEN_STATUSES = ['created', 'pending_customer', 'authorized'];
 
+/** Gateway card network → a short, comparable uppercase label (VISA, MASTERCARD). */
+export function normaliseCardScheme(raw?: string | null): string | null {
+  const value = (raw ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
+  return value ? value.slice(0, 30) : null;
+}
+
 @Injectable()
 export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PaymentIntentsService.name);
@@ -163,14 +169,30 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     if (!intent.gatewayOrderRef) return intent;
 
     const gateway = await this.ngenius.getStatus(intent.gatewayOrderRef);
-    const next = this.mapGatewayStatus(intent, gateway.status, gateway.rawState, gateway.amountMinor);
+    const cardScheme = normaliseCardScheme(gateway.cardScheme);
+    const next = this.mapGatewayStatus(
+      intent,
+      gateway.status,
+      gateway.rawState,
+      gateway.amountMinor,
+      cardScheme,
+    );
     if (!next) {
       // Still pending — only refresh the raw state + expiry.
       if (intent.status === 'pending_customer' && this.isExpired(intent)) {
-        return this.update(intent.id, { status: 'expired', gatewayState: gateway.rawState });
+        return this.update(intent.id, {
+          status: 'expired',
+          gatewayState: gateway.rawState,
+          ...(cardScheme && intent.cardScheme !== cardScheme ? { cardScheme } : {}),
+        });
       }
-      if (intent.gatewayState !== gateway.rawState) {
-        return this.update(intent.id, { gatewayState: gateway.rawState });
+      const patch: Partial<typeof paymentIntents.$inferInsert> = {};
+      if (intent.gatewayState !== gateway.rawState) patch.gatewayState = gateway.rawState;
+      // The network is reported on the captured card entry; keep it as soon as
+      // the gateway tells us, so a captured intent never loses its brand.
+      if (cardScheme && intent.cardScheme !== cardScheme) patch.cardScheme = cardScheme;
+      if (Object.keys(patch).length > 0) {
+        return this.update(intent.id, { ...patch, updatedAt: new Date() });
       }
       return intent;
     }
@@ -373,6 +395,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     status: 'captured' | 'authorized' | 'pending' | 'failed',
     rawState: string,
     amountMinor?: number,
+    cardScheme?: string | null,
   ): Partial<typeof paymentIntents.$inferInsert> | null {
     if (status === 'captured') {
       // Guard against a partial collection being treated as paid in full.
@@ -387,13 +410,19 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       return {
         status: 'captured',
         gatewayState: rawState,
+        ...(cardScheme ? { cardScheme } : {}),
         capturedAt: new Date(),
         failureReason: null,
         updatedAt: new Date(),
       };
     }
     if (status === 'authorized') {
-      return { status: 'authorized', gatewayState: rawState, updatedAt: new Date() };
+      return {
+        status: 'authorized',
+        gatewayState: rawState,
+        ...(cardScheme ? { cardScheme } : {}),
+        updatedAt: new Date(),
+      };
     }
     if (status === 'failed') {
       return {

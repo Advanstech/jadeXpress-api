@@ -60,29 +60,35 @@ async function connect() {
 }
 
 async function retire(client) {
+  // Retire by email *or* name: a retired row has its email cleared, so matching
+  // on name is what stops a re-run from leaving retired copies behind.
   const { rows } = await client.query(
-    'select id from staff_profile where email = $1',
+    `select id from staff_profile
+      where email = $1
+         or (first_name = 'Test' and last_name = 'Manager' and role = 'manager')`,
     [EMAIL],
   );
   if (!rows.length) {
     console.log(`No ${EMAIL} row — nothing to retire.`);
     return;
   }
-  const id = rows[0].id;
-  await client.query(
-    `update staff_profile
-        set is_active = false,
-            email = null,
-            password_hash = null,
-            updated_at = now()
-      where id = $1`,
-    [id],
-  );
-  await client.query(
-    'update refresh_token set revoked_at = now() where staff_id = $1 and revoked_at is null',
-    [id],
-  );
-  console.log(`Retired ${id}: inactive, email cleared, refresh tokens revoked.`);
+  for (const row of rows) {
+    const id = row.id;
+    await client.query(
+      `update staff_profile
+          set is_active = false,
+              email = null,
+              password_hash = null,
+              updated_at = now()
+        where id = $1`,
+      [id],
+    );
+    await client.query(
+      'update refresh_token set revoked_at = now() where staff_id = $1 and revoked_at is null',
+      [id],
+    );
+    console.log(`Retired ${id}: inactive, email cleared, refresh tokens revoked.`);
+  }
   console.log('Audit rows are kept — `audit_log.staff_id` has no cascade.');
 }
 
@@ -100,7 +106,11 @@ async function create(client) {
   const pinHash = await bcrypt.hash(crypto.randomInt(100000, 999999).toString(), 10);
 
   const { rows: existing } = await client.query(
-    'select id from staff_profile where email = $1',
+    `select id from staff_profile
+      where email = $1
+         or (first_name = 'Test' and last_name = 'Manager' and role = 'manager')
+      order by created_at
+      limit 1`,
     [EMAIL],
   );
 
@@ -110,6 +120,7 @@ async function create(client) {
     await client.query(
       `update staff_profile
           set is_active = true,
+              email = $4,
               store_id = $2,
               role = 'manager',
               password_hash = $3,
@@ -118,7 +129,7 @@ async function create(client) {
               pin_locked_until = null,
               updated_at = now()
         where id = $1`,
-      [id, store.id, passwordHash],
+      [id, store.id, passwordHash, EMAIL],
     );
     console.log(`Reset existing test manager ${id}`);
   } else {

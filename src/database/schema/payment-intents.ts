@@ -49,6 +49,9 @@ export const paymentIntents = pgTable(
     paymentUrl: text('payment_url'),
     // Raw gateway state, kept verbatim for support/disputes
     gatewayState: varchar('gateway_state', { length: 40 }),
+    // Card network reported by the gateway on capture — VISA | MASTERCARD.
+    // Null for MoMo intents and card slips typed/attested at the till.
+    cardScheme: varchar('card_scheme', { length: 30 }),
     failureReason: text('failure_reason'),
 
     expiresAt: timestamp('expires_at', { withTimezone: true }),

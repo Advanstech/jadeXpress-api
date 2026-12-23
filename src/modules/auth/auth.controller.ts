@@ -81,6 +81,15 @@ export class AuthController {
     return this.authService.logout(dto.refreshToken);
   }
 
+  // ── Current account ───────────────────────────────────────────────────────
+
+  @Get('me')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Current signed-in staff account and status' })
+  me(@CurrentUser() user: JwtPayload) {
+    return this.authService.me(user.sub);
+  }
+
   // ── Sessions: one per device, managed from the phone ──────────────────────
 
   @Get('sessions')
