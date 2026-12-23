@@ -304,7 +304,7 @@ export class DashboardService {
     let to = parseDay(toDate, (() => { const d = new Date(); d.setHours(23, 59, 59, 999); return d; })(), true);
     if (from > to) [from, to] = [to, from];
 
-    return this.db
+    const rows = await this.db
       .select({
         date: sql<string>`date(${sales.createdAt})`,
         revenue: sql<number>`coalesce(sum(${sales.totalPesewas}), 0)`,
@@ -321,5 +321,37 @@ export class DashboardService {
       )
       .groupBy(sql`date(${sales.createdAt})`)
       .orderBy(sql`date(${sales.createdAt})`);
+
+    // Zero-fill every day in the window so charts show quiet days as zeros
+    // instead of silently compressing the axis. Capped to avoid materialising
+    // an unbounded "all time" range.
+    const spanDays = Math.min(
+      Math.round((to.getTime() - from.getTime()) / 86_400_000) + 1,
+      400,
+    );
+    if (spanDays <= 0 || spanDays > 400) return rows;
+
+    const dayKey = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const byDate = new Map(
+      rows.map((r) => [String(r.date).slice(0, 10), r]),
+    );
+    const filled: typeof rows = [];
+    const cursor = new Date(from);
+    cursor.setHours(0, 0, 0, 0);
+    const endDay = new Date(to);
+    endDay.setHours(0, 0, 0, 0);
+    while (cursor.getTime() <= endDay.getTime() && filled.length < spanDays) {
+      const key = dayKey(cursor);
+      filled.push(
+        byDate.get(key) ?? {
+          date: key,
+          revenue: 0,
+          count: 0,
+        },
+      );
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return filled;
   }
 }

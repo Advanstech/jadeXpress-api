@@ -1,5 +1,5 @@
 import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, BadRequestException, ForbiddenException } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { StaffService } from './staff.service';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
@@ -207,9 +207,19 @@ export class StaffController {
 
   @Get(':id/activities')
   @Roles('manager', 'owner')
-  @ApiOperation({ summary: 'Get staff activity history (audit logs + shift events)' })
-  getActivities(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.staffService.getActivities(id, staffScope(user));
+  @ApiOperation({ summary: 'Get staff activity history (audit logs + shift events), paginated via limit/offset' })
+  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Page size (default 60, max 100)' })
+  @ApiQuery({ name: 'offset', required: false, type: Number, description: 'Rows to skip (default 0)' })
+  getActivities(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
+    return this.staffService.getActivities(id, staffScope(user), {
+      limit: limit ? Number(limit) : undefined,
+      offset: offset ? Number(offset) : undefined,
+    });
   }
 
   @Post('clock-in')

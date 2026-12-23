@@ -345,8 +345,18 @@ export class StaffService {
     return { success: true, temporaryPin: rawPin };
   }
 
-  async getActivities(id: string, storeId?: string) {
+  async getActivities(
+    id: string,
+    storeId?: string,
+    paging?: { limit?: number; offset?: number },
+  ) {
     const { auditLogs } = await import('../../database/schema');
+
+    const limit = Math.min(Math.max(paging?.limit ?? 60, 1), 100);
+    const offset = Math.max(paging?.offset ?? 0, 0);
+    // Fetch enough of both sources to satisfy the requested window after the
+    // merge+sort. Capped so a pathological history cannot pull the whole table.
+    const fetchDepth = Math.min(offset + limit, 500);
 
     // Verify the staff member belongs to the caller's store
     const staffConditions = [eq(staffProfile.id, id)];
@@ -364,7 +374,7 @@ export class StaffService {
       .from(auditLogs)
       .where(eq(auditLogs.staffId, id))
       .orderBy(desc(auditLogs.createdAt))
-      .limit(50);
+      .limit(fetchDepth);
 
     // Also fetch shift events as activity items
     const shifts = await this.db
@@ -372,7 +382,7 @@ export class StaffService {
       .from(shiftReconciliation)
       .where(eq(shiftReconciliation.staffId, id))
       .orderBy(desc(shiftReconciliation.clockIn))
-      .limit(20);
+      .limit(Math.min(fetchDepth, 200));
 
     const shiftEvents = shifts.flatMap((s) => {
       const events: any[] = [{
@@ -395,10 +405,10 @@ export class StaffService {
       return events;
     });
 
-    // Merge and sort all activity events by date descending
+    // Merge and sort all activity events by date descending, then page.
     const combined = [...logs, ...shiftEvents]
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 60);
+      .slice(offset, offset + limit);
 
     return combined;
   }
